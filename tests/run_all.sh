@@ -43,9 +43,10 @@ echo "${BOLD} CRAZYTOP Tier 1 — chạy toàn bộ test${NC}"
 echo "${BOLD}════════════════════════════════════════════════════════════════${NC}"
 echo "${DIM} Python: $(python3 -V 2>&1)${NC}"
 
-run_suite "tests/test_all.py"       "1/3  Lõi 4 vòng + i18n + tool an toàn"
-run_suite "tests/test_server.py"    "2/3  API server + vòng lặp tool (Ollama giả)"
-run_suite "tests/test_bot_flow.py"  "3/3  Bot Telegram — bấm qua từng màn"
+run_suite "tests/test_all.py"       "1/4  Lõi 4 vòng + i18n + tool an toàn"
+run_suite "tests/test_server.py"    "2/4  API server + vòng lặp tool (Ollama giả)"
+run_suite "tests/test_bot_flow.py"  "3/4  Bot Telegram — bấm qua từng màn"
+run_suite "tests/test_autotrain.py" "4/4  Autotrain — thu thập, lọc, eval, job, promote"
 
 # dọn thư mục tạm do test sinh ra
 find tests -maxdepth 1 -type d -name '_*' -exec rm -rf {} + 2>/dev/null || true

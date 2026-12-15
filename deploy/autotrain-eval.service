@@ -1,0 +1,11 @@
+[Unit]
+Description=CRAZYTOP eval hằng tuần (đo drift, cập nhật baseline)
+After=crazytop.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/crazytop
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/flock -n /run/crazytop-autotrain.lock /opt/crazytop/.venv/bin/python3 training/autotrain.py eval
+Nice=15
+TimeoutStartSec=900

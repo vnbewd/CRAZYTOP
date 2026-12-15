@@ -1,0 +1,20 @@
+[Unit]
+Description=CRAZYTOP autotrain loop (collect → build → eval → job)
+Documentation=file:/opt/crazytop/training/AUTOTRAIN.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/crazytop
+Environment=PYTHONUNBUFFERED=1
+# flock: nếu vòng trước chưa xong thì bỏ qua, không chạy chồng
+ExecStart=/usr/bin/flock -n /run/crazytop-autotrain.lock /opt/crazytop/.venv/bin/python3 training/autotrain.py loop --notify
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=1800
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,11 @@
+[Unit]
+Description=Chạy vòng autotrain CRAZYTOP mỗi đêm (03:30 giờ VN)
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+RandomizedDelaySec=600
+Unit=autotrain.service
+
+[Install]
+WantedBy=timers.target
