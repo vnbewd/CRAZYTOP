@@ -1,0 +1,27 @@
+[Unit]
+Description=CRAZYTOP Tier1 API (FastAPI + Ollama tool loop)
+After=network-online.target ollama.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=crazytop
+Group=crazytop
+WorkingDirectory=/opt/crazytop
+EnvironmentFile=/opt/crazytop/.env
+ExecStart=/opt/crazytop/.venv/bin/uvicorn app.server:app --host 127.0.0.1 --port 8100 --workers 1
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=3
+# Giới hạn để không kéo sập máy: điều chỉnh theo RAM VPS
+# 3b ~3GB, 7b cần ~6-7GB → VPS 8GB RAM nên để 6G + swap 4G
+MemoryMax=6G
+# Bảo mật cơ bản
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/crazytop/data /opt/crazytop/logs
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

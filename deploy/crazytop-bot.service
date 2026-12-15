@@ -1,0 +1,26 @@
+[Unit]
+Description=CRAZYTOP Tier1 — Bot Telegram (telebot + i18n 3 ngôn ngữ)
+After=network-online.target crazytop.service
+Wants=network-online.target
+# Bot chỉ cần API server đã lên; nếu server chưa lên bot vẫn chạy và báo lỗi khi gọi.
+
+[Service]
+Type=simple
+User=crazytop
+Group=crazytop
+WorkingDirectory=/opt/crazytop
+EnvironmentFile=/opt/crazytop/.env
+ExecStart=/opt/crazytop/.venv/bin/python3 -m bot.main
+Restart=always
+RestartSec=5
+# Bot chỉ giữ state trong RAM + sqlite, không cần nhiều
+MemoryMax=1G
+# Bảo mật cơ bản
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/crazytop/data /opt/crazytop/logs
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

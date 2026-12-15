@@ -1,0 +1,13 @@
+.env
+*.env
+*.key
+*.pem
+*.zip
+*.tar.gz
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+data/
+models/
+logs/

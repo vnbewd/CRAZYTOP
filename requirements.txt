@@ -1,0 +1,34 @@
+# ===== CRAZYTOP Tier 1 — requirements =====
+# Python 3.10+ (khuyến nghị 3.11/3.12). Cài: pip install -r requirements.txt
+
+# --- API server (Ring 0..3 + tool loop) ---
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+httpx==0.28.1
+pydantic==2.10.4
+
+# --- Bot Telegram (pyTelegramBotAPI = import telebot) ---
+pyTelegramBotAPI==4.24.0
+
+# --- Tool layer: đọc link ---
+trafilatura==2.0.0
+yt-dlp>=2025.1.1
+
+# --- Tool layer: GitHub / Drive ---
+google-api-python-client==2.160.0
+google-auth==2.37.0
+
+# --- Tool layer: giải nén RAR / ZIP / 7z ---
+py7zr==0.22.0
+rarfile==4.2
+# rarfile cần binary unrar/unar trên hệ thống:
+#   Ubuntu/Debian: sudo apt install unrar-free p7zip-full
+#   (không có unrar thì ZIP/7z vẫn chạy, chỉ RAR là lỗi)
+
+# --- Tuỳ chọn: train LoRA (KHÔNG cần cho Tier 1, chỉ bật khi làm Tầng 2) ---
+# Đừng cài vào venv production — nặng ~4GB và đụng phiên bản torch.
+# unsloth
+# transformers
+# datasets
+# peft
+# trl

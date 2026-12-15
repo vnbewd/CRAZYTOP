@@ -1,0 +1,1009 @@
+================================================================================
+HANDOFF — CRAZYTOP TIER 1
+Phiên bản: 2.1  |  Ngày: 15/12/2026  |  Ngôn ngữ: tiếng Việt
+Thay đổi so với 1.0: kiến trúc 4 VÒNG (Ring 0..3) + bot Telegram đa ngôn ngữ
+(vi / en / zh) đã gắn vào, code chạy được, có handoff để mở phiên mới là làm tiếp.
+2.1: sửa 2 bug thật của bot (link mời crash khi get_me() lỗi; nút trong menu
+nhóm không có handler) + đóng kèm bộ test 386 mục chạy được offline (mục 11.0).
+Mục đích: bàn giao để phiên sau (hoặc agent khác) dựng tiếp mà KHÔNG hỏi lại
+những gì file này đã trả lời.
+================================================================================
+
+--------------------------------------------------------------------------------
+0. ĐỌC TRƯỚC — 60 GIÂY
+--------------------------------------------------------------------------------
+
+0.1 ĐÃ CÓ trong pack này (đừng làm lại)
+
+[✓] Ring 0 — lõi prompt CRAZYTOP: core/system_prompt.txt (có marker BEGIN/END,
+    ghép bằng core/prompt.py, cache theo mtime → sửa file là tự nạp lại)
+[✓] Ring 1 — skills registry: core/skills.py + 5 skill trong skills/*.md
+    (video_script, caption_social, football_stats, research_brief, pipeline_code)
+[✓] Ring 2 — tool layer 9 tool: app/tools.py (đọc link, metadata video, RAR/ZIP/7z,
+    GitHub, Drive, memory note, shell allowlist)
+[✓] Ring 3 — bộ nhớ dài hạn: core/memory.py (SQLite + FTS5 + dedupe, 3 lớp)
+[✓] API server FastAPI + vòng lặp tool ≤ 6 lượt: app/server.py
+[✓] Định tuyến model 3b/7b: app/routing.py
+[✓] BOT TELEGRAM đa ngôn ngữ: bot/ (telebot, 3 tầng menu, 119 key × 3 ngôn ngữ)
+[✓] DB bot: bot/repo.py (users, groups, messages, files, invites, tickets, topups)
+[✓] Hạ tầng: requirements.txt, .env.example, deploy/install.sh, deploy/*.service,
+    deploy/Modelfile
+[✓] Đường train: training/lora_unsloth.py + training/sample.jsonl
+
+CHƯA LÀM (cần môi trường thật của bạn, không thể làm trong sandbox):
+[ ] Cài trên VPS thật + pull model (Ollama)
+[ ] Điền BOT_TOKEN / ADMIN_CHAT_ID vào .env
+[ ] Test 9 tool với dữ liệu thật (Drive service account, GitHub PAT)
+[ ] Đo tốc độ tok/s thật trên máy bạn để chốt 3b hay 7b
+[ ] Sinh 3.000–5.000 mẫu SFT từ script/caption cũ của bạn
+[ ] (Tuỳ chọn) RAG vector — chỉ bật khi FTS5 trả kết quả kém (mục 7.4)
+[ ] (Tuỳ chọn) domain + nginx + TLS nếu muốn gọi API từ ngoài
+
+0.2 Muốn gì thì đọc mục nào
+
+| Bạn muốn                          | Đọc mục |
+|-----------------------------------|---------|
+| Hiểu tại sao thiết kế như vậy     | 1, 2    |
+| Sửa lõi prompt / nhân cách        | 4       |
+| Thêm năng lực KHÔNG train lại     | 5, 13   |
+| Thêm tool (ADB, MQTT, Excel...)   | 6       |
+| Nó nhớ lâu, nhớ đúng              | 7       |
+| Sửa bot / thêm ngôn ngữ / menu    | 8       |
+| Cài lên VPS, chạy 24/7            | 10      |
+| Kiểm tra xem có hỏng gì không     | 11      |
+| Train LoRA / CPT                  | 12      |
+| Câu hỏi phiên sau phải hỏi bạn    | 14      |
+| Bẫy không được vi phạm            | 15      |
+
+0.3 Ba câu chốt định hướng (đọc 1 lần, nhớ cả đời)
+
+1. Ring 0 hẹp KHÔNG làm nó ngu. Hẹp Ring 0 = ổn định. Năng lực mọc ở Ring 1/2/3.
+2. Model là bộ phận THAY ĐƯỢC. Tài sản là corpus + pipeline + skill library.
+3. Thêm 1 file .md = thêm 1 năng lực. Thêm 1 tool = thêm 1 tay chân. Không cần train.
+
+--------------------------------------------------------------------------------
+1. MỤC TIÊU & PHẠM VI
+--------------------------------------------------------------------------------
+
+1.1 CRAZYTOP là gì
+
+Trợ lý AI chạy NỘI BỘ trên VPS của bạn, phục vụ đúng một dây chuyền:
+
+    nghiên cứu chủ đề → dàn ý → kịch bản video → caption/SEO
+    → quản lý tư liệu (link, file nén, GitHub, Drive) → hỗ trợ pipeline video
+
+Giao diện: bot Telegram (đa ngôn ngữ) + API nội bộ (cho script Python/ADB gọi).
+
+1.2 CRAZYTOP KHÔNG là gì
+
+- Không phải chatbot đa dụng "hỏi gì cũng biết". Nếu bạn cần thứ đó, dùng model lớn
+  qua API, đừng tự dựng.
+- Không phải JARVIS tự lập kế hoạch dài, tự quyết định thay bạn. Nó là JARVIS theo
+  nghĩa "làm việc được": nghe → hiểu → gọi tool → trả kết quả.
+- Không phải sản phẩm để bán. Nó là công cụ + tài sản vận hành của kênh bạn.
+
+1.3 Vì sao giới hạn phạm vi mà vẫn không thành "chatbot ngu"
+
+Ba tầng "phạm vi" — chỉ MỘT tầng được phép cố định:
+
+| Tầng                    | Cố định? | Vì sao |
+|-------------------------|----------|--------|
+| Phạm vi SFT (data dạy)  | ✅ hẹp   | Template ổn định → model không "ngơ". Đây là lý do kỹ thuật |
+| Phạm vi tool (làm được) | ❌ mở    | Thêm tool = thêm năng lực, không train lại |
+| Phạm vi kiến thức       | ❌ mở    | Base model + RAG lo, không nhồi vào weight |
+
+Nói cách khác: hẹp SFT = model ổn định. Năng lực đến từ Ring 1/2/3 — không có trần.
+
+1.4 Di sản nằm ở đâu (quan trọng hơn mọi thứ trong file này)
+
+KHÔNG nằm ở file weight. 20 năm nữa kiến trúc transformer sẽ bị thay, weight hôm nay
+vô dụng như file .doc 2005. Di sản nằm ở 3 thứ cộng dồn theo thời gian:
+
+1. CORPUS của bạn — script bóng đá, caption, comment của fan, cách bạn nói.
+   Không ai có bản copy. Đây là thứ duy nhất không thể tải về từ HuggingFace.
+2. PIPELINE — ý → script → voice → video → đăng → đo. Tài sản vận hành.
+3. SKILL LIBRARY — 50 file .md hôm nay, 500 file sau 2 năm. Port được sang bất kỳ
+   model nào, không phụ thuộc hãng.
+
+Nếu 3 thứ trên có sẵn: đổi model mất 1 ngày. Nếu không có: đổi model xong vẫn là
+chatbot vô dụng. Cho nên khi mở rộng, ưu tiên viết skill + gom data trước khi train.
+
+--------------------------------------------------------------------------------
+2. KIẾN TRÚC — 4 VÒNG
+--------------------------------------------------------------------------------
+
+2.1 Bảng 4 vòng
+
+| Vòng   | Tên             | Chứa gì                                  | Sửa bằng cách | Tốc độ mở rộng |
+|--------|-----------------|------------------------------------------|---------------|----------------|
+| Ring 0 | Lõi (core)      | persona, phạm vi, format output, quy tắc | sửa .txt + bump version (SFT nếu muốn) | chậm, cố ý |
+| Ring 1 | Skill packs     | file .md: hướng dẫn cho 1 loại việc      | THẢ FILE MỚI, không sửa code | 1 file = 1 năng lực |
+| Ring 2 | Tool layer      | hàm Python: đọc link, giải nén, git...   | thêm hàm + khai báo TOOL_SPECS | vài chục dòng code |
+| Ring 3 | Memory          | fact/pref/project/decision + FTS5 + log  | tự động ghi khi dùng | càng chạy càng giỏi |
+
+Nguyên tắc vàng:
+- Ring 0 mà mở rộng liên tục = model loãng, SFT vô nghĩa.
+- Ring 1/2/3 mở vô hạn, và KHÔNG cần đụng weight.
+- Muốn "nó khôn hơn" → 90% trường hợp là thêm skill hoặc thêm memory, không phải train.
+
+2.2 Luồng 1 request (tóm tắt, chi tiết ở mục 9)
+
+    User (Telegram / script)
+        │  text + lang + user_id + history
+        ▼
+    bot/ai.py ──HTTP──► app/server.py  /chat
+                            │
+                            ├─ Ring 0: core/system_prompt.txt  (luôn nạp)
+                            ├─ Ring 1: skills.pick(message) → tối đa 2 skill
+                            ├─ Ring 3: memory.search(user_id, message) → khối nhớ
+                            ├─ khoá ngôn ngữ: "reply ONLY in Vietnamese/English/Chinese"
+                            │
+                            ▼   1 system message duy nhất
+                        Ollama (qwen2.5:3b | 7b theo routing)
+                            │
+                     có tool_calls? ──có──► Ring 2: call_tool() → lặp ≤ 6 lượt
+                            │không
+                            ▼
+                        answer + trace  →  bot gửi lại (chia nhỏ 4000 ký tự)
+
+2.3 Ranh giới — cái gì KHÔNG thuộc 4 vòng
+
+- Bot Telegram (menu, điểm, invite, ticket, chống spam): là LỚP GIAO DIỆN, không
+  phải trí tuệ. Sửa bot không ảnh hưởng chất lượng trả lời.
+- DB bot (bot.sqlite3) khác DB memory (memory.sqlite3) khác DB notes. Đừng gộp —
+  memory phục vụ model, bot DB phục vụ kinh tế/người dùng.
+- Client bên ngoài (D:\JARVIS_AI, script ADB, app Android) chỉ là consumer của API.
+
+--------------------------------------------------------------------------------
+3. CÂY THƯ MỤC (thực tế trong pack)
+--------------------------------------------------------------------------------
+
+crazytop-tier1/
+├── README.txt                    # quick start 5 phút
+├── HANDOFF_CRAZYTOP_Tier1.txt    # file này
+├── requirements.txt              # deps (server + bot + tool)
+├── .env.example                  # copy → .env rồi sửa
+│
+├── core/                         # 4 vòng: Ring 0, 1, 3
+│   ├── __init__.py
+│   ├── system_prompt.txt         # Ring 0 — LÕI, có marker BEGIN/END PROMPT
+│   ├── prompt.py                 # ghép 1 system message (Ring0+1+3+lang lock)
+│   ├── skills.py                 # Ring 1 — quét skills/, chấm điểm, chọn
+│   └── memory.py                 # Ring 3 — SQLite FTS5, dedupe, log
+│
+├── skills/                       # Ring 1 — THẢ FILE .MD VÀO ĐÂY LÀ XONG
+│   ├── video_script.md
+│   ├── caption_social.md
+│   ├── football_stats.md
+│   ├── research_brief.md
+│   └── pipeline_code.md
+│
+├── app/                          # API server + Ring 2
+│   ├── server.py                 # FastAPI: /chat /health /skills /memory/*
+│   ├── routing.py                # chọn 3b hay 7b
+│   ├── tools.py                  # Ring 2 — 9 tool + 4 lớp an toàn
+│   └── __init__.py
+│
+├── bot/                          # Telegram layer
+│   ├── main.py                   # entry: load .env, set commands, polling
+│   ├── config.py                 # MỌI con số kinh tế + đường dẫn
+│   ├── i18n.py                   # t(), detect(), missing_keys(), startup_check()
+│   ├── locales/
+│   │   ├── vi.json               # 119 key (nguồn chuẩn — thiếu key thì fallback về đây)
+│   │   ├── en.json               # 119 key
+│   │   └── zh.json               # 119 key
+│   ├── keyboards.py              # inline keyboard, mọi chữ đi qua t(lang,...)
+│   ├── handlers.py               # router chính: command, callback, group, AI
+│   ├── repo.py                   # SQLite: users/groups/messages/invites/tickets
+│   └── ai.py                     # cầu nối bot → API (không bao giờ crash vì model chết)
+│
+├── deploy/
+│   ├── install.sh                # một lệnh cài trên VPS Ubuntu
+│   ├── crazytop.service          # API server (8100)
+│   ├── crazytop-bot.service      # bot Telegram
+│   └── Modelfile                 # ollama create crazytop:3b
+│
+└── training/
+    ├── lora_unsloth.py           # script QLoRA (chạy ở máy có GPU, không phải VPS)
+    └── sample.jsonl              # 4 mẫu SFT đúng template
+
+Ghi chú: CHỈ có MỘT lõi prompt là core/system_prompt.txt. Bản 1.0 (app/system_prompt.txt)
+đã được gộp vào core/ và xoá — nếu bạn tìm thấy bản cũ ở đâu đó thì bỏ đi, đừng dùng,
+vì nó không có marker và không được prompt.py nạp.
+
+--------------------------------------------------------------------------------
+4. RING 0 — LÕI (cố định, đừng nới)
+--------------------------------------------------------------------------------
+
+4.1 File & marker
+
+File: core/system_prompt.txt
+Đường dẫn đổi được bằng biến môi trường CORE_PROMPT_FILE.
+
+File có 2 phần:
+  - Trên [BEGIN PROMPT]: ghi chú cho người đọc (version, lịch sử sửa). KHÔNG vào model.
+  - Giữa [BEGIN PROMPT] và [END PROMPT]: phần THẬT SỰ gửi cho model.
+  - Dưới [END PROMPT]: ghi chú.
+
+QUY TẮC MARKER: phải ĐỨNG RIÊNG MỘT DÒNG, đúng chữ:
+    [BEGIN PROMPT]
+    [END PROMPT]
+Lý do: core/prompt.py dùng regex `^\[BEGIN PROMPT\]\s*$` (multiline). Bản đầu tiên
+dùng find() nên dính dòng ghi chú có nhắc tên marker → cắt còn 2 ký tự → model nhận
+prompt rỗng và trả lời như thằng mất trí. Đây là bug thật đã xảy ra, đừng lặp lại.
+
+4.2 Nội dung lõi — 9 mục (giữ đúng thứ tự, đánh số để SFT ổn định)
+
+  1. DANH TÍNH — CRAZYTOP là ai, chủ là ai, chạy ở đâu
+  2. PHẠM VI — 5 việc được làm, việc ngoài phạm vi thì nói 1 câu rồi kéo về
+  3. NGUYÊN TẮC TRẢ LỜI — ngắn, gạch đầu dòng, tiếng Việt, không nịnh
+  4. CHỐNG BỊA — không có số liệu thì nói không có, phải ghi [nguồn: ...]
+  5. TOOL — liệt kê 9 tool để model biết mình có tay chân gì
+  6. ĐỊNH DẠNG OUTPUT — template cho script/caption/tóm tắt
+  7. BẢO MẬT — không đọc/in .env, token, mật khẩu; không gửi dữ liệu ra ngoài
+  8. NGÔN NGỮ — trả lời theo {LANG_NAME} (placeholder, prompt.py thay lúc chạy)
+  9. CHECKLIST TRƯỚC KHI GỬI — tự soát 3 câu (đúng phạm vi? có nguồn? đúng format?)
+
+4.3 Cách ghép prompt (core/prompt.py)
+
+build_system_prompt(lang, skills, memory_block, user_name) trả về MỘT string:
+
+    [Ring 0 core — đã thay {LANG_NAME}]
+    ## NGƯỜI DÙNG HIỆN TẠI        (nếu có tên)
+    ## KỸ NĂNG ĐANG NẠP (Ring 1)   (tối đa MAX_SKILL_CHARS)
+    ## BỘ NHỚ LIÊN QUAN (Ring 3)   (tối đa MAX_MEMORY_CHARS)
+    ## KHOÁ NGÔN NGỮ LƯỢT NÀY      (luôn ở cuối — câu cuối có sức nặng nhất)
+
+Vì sao khoá ngôn ngữ ở CUỐI: model tuân theo chỉ dẫn gần nhất mạnh hơn. Nếu để ở
+đầu, nó bị 3 khối skill/memory chen giữa và dễ trả lời sai tiếng.
+
+4.4 Chỉ 1 system message — vì sao
+
+Ollama/Qwen dùng chat template Qwen: system phải đứng đầu và chỉ 1. Nếu bạn gửi
+2 message role=system, template render sai → model trả lời lẫn lộn hoặc bỏ qua
+phần sau. Cho nên: MỌI thứ (lõi + skill + memory + lang) được gộp thành 1 string.
+
+4.5 Khi nào sửa Ring 0
+
+Sửa khi: đổi nhân cách, đổi phạm vi nghiệp vụ, đổi format output bắt buộc.
+KHÔNG sửa khi: muốn thêm 1 loại việc mới (→ viết skill .md), muốn nó biết thêm
+kiến thức (→ RAG/memory), muốn nó gọi được tool mới (→ Ring 2).
+
+Mỗi lần sửa: bump version ở đầu file (v2.1, v2.2...), ghi 1 dòng lý do. Vì Ring 0
+là thứ được SFT, nếu bạn đổi nó sau khi train thì bộ LoRA cũ sẽ lệch template →
+phải train lại. Đây là lý do phải bump version cẩn thận.
+
+4.6 Bẫy Ring 0 (đã từng xảy ra)
+
+| Bẫy | Hậu quả | Cách tránh |
+|-----|---------|------------|
+| Marker dính dòng ghi chú | Prompt bị cắt còn 2 ký tự, model nói nhảm | Marker đứng riêng 1 dòng; test bằng extract_block() |
+| 2 system message | Model bỏ qua phần sau, trả lời lẫn ngôn ngữ | Chỉ dùng build_system_prompt() |
+| Nhét cả 5 skill vào 1 lượt | Trôi ngữ cảnh, model lẫn hướng dẫn | MAX_SKILLS_PER_TURN=2 |
+| Prompt dài quá num_ctx | Mất phần đầu (có thể mất luôn nhân cách) | num_ctx 4096 + clip tool output |
+| Sửa prompt mà không bump version | LoRA cũ lệch template, chất lượng tụt | Bump version mỗi lần sửa |
+
+--------------------------------------------------------------------------------
+5. RING 1 — SKILL REGISTRY (mở rộng không cần train)
+--------------------------------------------------------------------------------
+
+5.1 Định dạng 1 skill = 1 file .md trong skills/
+
+    ---
+    name: video_script
+    title: Kịch bản video
+    triggers: kịch bản, script, hook, video, beat, cta
+    tools: video_info, fetch_url
+    priority: 10
+    version: 1
+    ---
+    (nội dung hướng dẫn — viết như SOP cho người mới, càng cụ thể càng tốt)
+
+| Field      | Bắt buộc | Ý nghĩa |
+|------------|----------|---------|
+| name       | nên có   | id skill (dùng để ép skill từ nút Công cụ) |
+| title      | không    | tên hiển thị trong prompt |
+| triggers   | CÓ       | từ khoá cách nhau dấu phẩy, so khớp không dấu |
+| tools      | không    | tool skill này được phép dùng |
+| priority   | không    | cộng vào điểm khớp (skill quan trọng để 10-20) |
+| version    | không    | tăng khi sửa nội dung, để biết bản nào đang chạy |
+
+5.2 Cách chọn skill (core/skills.py) — không gọi model, rẻ
+
+    score = 10 × (trigger dài > 3 ký tự khớp)  hoặc  6 × (trigger ngắn khớp)
+          + 20 nếu tên skill xuất hiện nguyên văn
+          + priority (chỉ khi score > 0)
+    → lấy top MAX_SKILLS_PER_TURN (mặc định 2), score > 0
+
+So khớp KHÔNG DẤU: "kịch bản" khớp "kich ban", "KỊCH BẢN". Người dùng gõ không dấu
+vẫn trúng skill — quan trọng với tiếng Việt.
+
+5.3 5 skill có sẵn
+
+| File                 | Dùng khi nào                        | Tool khai báo |
+|----------------------|-------------------------------------|---------------|
+| video_script.md      | viết kịch bản video (hook/beat/CTA) | video_info, fetch_url |
+| caption_social.md    | caption FB/TikTok/YouTube + hashtag | — |
+| football_stats.md    | số liệu bóng đá, không được bịa     | fetch_url |
+| research_brief.md    | gom nguồn → brief có trích dẫn      | fetch_url, github_read |
+| pipeline_code.md     | script FFmpeg/yt-dlp/Python         | run_shell (nếu bật) |
+
+5.4 Thêm 1 năng lực mới = 3 bước, KHÔNG sửa code, KHÔNG train
+
+  1) Tạo skills/<ten>.md với front-matter như 5.1
+  2) Viết nội dung như SOP: làm gì, theo thứ tự nào, ví dụ đúng/sai, format output
+  3) Test: python3 -m core.skills "câu thử của bạn"
+     → xem skill bạn vừa viết có nằm trong "→ chọn:" không
+
+Bot đang chạy vẫn nhận skill mới (skills.load_all cache theo mtime, tự nạp lại).
+Không cần restart, không cần deploy lại, không đụng weight.
+
+5.5 Giới hạn cần biết
+
+- MAX_SKILLS_PER_TURN=2 → nhiều hơn sẽ trôi ngữ cảnh.
+- PROMPT_MAX_SKILL_CHARS=6000 → skill quá dài bị cắt, phần sau mất.
+  Nếu skill dài thật, chia thành 2 file và để trigger khác nhau.
+- Skill chỉ là HƯỚNG DẪN. Nó không thêm kiến thức. Muốn thêm kiến thức → Ring 3.
+
+--------------------------------------------------------------------------------
+6. RING 2 — TOOL LAYER (tay chân, mở vô hạn)
+--------------------------------------------------------------------------------
+
+6.1 9 tool hiện có (app/tools.py)
+
+| Tool             | Làm gì                                    | Rủi ro | Chặn gì |
+|------------------|-------------------------------------------|--------|---------|
+| fetch_url        | tải trang → text sạch (trafilatura)       | SSRF   | IP private/localhost, scheme lạ |
+| video_info       | metadata video (yt-dlp, không tải file)   | nhẹ    | timeout |
+| list_archive     | liệt kê file trong zip/rar/7z             | zip-bomb | tổng size > TOOL_MAX_ARCHIVE_MB |
+| extract_archive  | giải nén vào CRAZYTOP_WORKDIR            | path traversal | chặn ../, tuyệt đối hoá path |
+| github_read      | đọc file/repo qua API (cần GITHUB_TOKEN)  | rate limit | chỉ đọc |
+| gdrive_read      | đọc file Drive (service account, read-only)| quyền | chỉ file được share cho SA |
+| note_save        | ghi note vào memory (Ring 3)              | nhẹ    | cần user_id |
+| note_search      | tìm trong memory (FTS5)                   | nhẹ    | cần user_id |
+| run_shell        | chạy lệnh trong allowlist                 | CAO    | mặc định TẮT, không shell=True |
+
+6.2 Bốn lớp an toàn (đừng nới khi chưa hiểu)
+
+1. SSRF: _block_private() — chặn IP private, loopback, link-local. Không có lớp này,
+   model có thể bị dụ đọc http://127.0.0.1:11434 hoặc metadata cloud (169.254.x).
+2. Path traversal: _safe_path() — mọi đường dẫn giải nén bị ép vào CRAZYTOP_WORKDIR,
+   chặn "../" để không ghi đè /etc hay .env.
+3. Zip bomb: kiểm tra tổng size giải nén > TOOL_MAX_ARCHIVE_MB (512MB) → dừng.
+4. Clip output: _clip(text, TOOL_MAX_CHARS=12000) — MỌI output tool bị cắt.
+
+Lớp 4 quan trọng nhất mà hay bị bỏ: một trang báo 200.000 ký tự nhồi vào num_ctx 4096
+sẽ đẩy system prompt ra khỏi cửa sổ → model mất nhân cách, nói nhảm. Nếu thấy bot
+"quên mình là ai" sau khi đọc link dài → chính là cái này.
+
+6.3 Thêm tool mới = sửa 2 chỗ
+
+  1) app/tools.py — viết hàm thuần, trả dict {"ok": bool, ...}, bọc _clip()
+  2) app/tools.py — thêm entry vào TOOL_SPECS (schema JSON cho Ollama function calling)
+  3) (nên làm) khai báo tên tool đó trong field `tools:` của skill tương ứng
+
+Tool mới KHÔNG cần train. Model đọc schema trong TOOL_SPECS là biết gọi.
+Ví dụ thêm tool ADB: def adb_shell(serial, cmd) → kiểm tra allowlist lệnh ADB →
+subprocess → _clip(). Xong.
+
+6.4 run_shell — mặc định TẮT
+
+TOOL_ALLOW_SHELL=0 → mọi lệnh trả {"ok": false, "error": "run_shell đang tắt"}.
+Bật (=1) thì chỉ chạy được lệnh trong SHELL_ALLOWLIST, và dùng subprocess với list
+args (KHÔNG shell=True) nên không bị chèn `; rm -rf /`.
+
+Chỉ bật khi: bạn đã hiểu rủi ro, bot chỉ mình bạn dùng, và VPS không chứa dữ liệu
+quan trọng của người khác.
+
+6.5 Bẫy tool
+
+| Bẫy | Hậu quả | Cách tránh |
+|-----|---------|------------|
+| Output tool dài không clip | Mất system prompt → model nói nhảm | Luôn _clip() |
+| Vòng lặp tool vô hạn | Cháy token, treo request | MAX_TOOL_ROUNDS=6 |
+| Tool lỗi → ném exception | Sập cả request | Mọi tool trả dict, không raise |
+| Model gọi tool không tồn tại | Lỗi 500 | call_tool trả {"ok":false,"error":"unknown tool"} |
+| RAR không giải nén được | Chỉ RAR lỗi, ZIP/7z vẫn OK | apt install unrar-free hoặc unar |
+
+--------------------------------------------------------------------------------
+7. RING 3 — MEMORY (càng chạy càng giỏi)
+--------------------------------------------------------------------------------
+
+7.1 Ba lớp
+
+| Lớp | Lưu gì | Tìm bằng | Tốc độ |
+|-----|--------|----------|--------|
+| Bảng memory | fact / pref / project / decision / note | SQL WHERE user_id | nhanh |
+| FTS5 (memory_fts) | bản sao text + tags | MATCH (từ khoá, không dấu) | rất nhanh |
+| memory_log | lịch sử tra cứu/hành động | đọc sau, để lọc trùng | — |
+
+7.2 Schema (core/memory.py)
+
+    memory(id, user_id, kind, text, tags, norm, created, used_at)
+    memory_fts  — FTS5, tokenize='unicode61 remove_diacritics 2' (tiếng Việt không dấu vẫn khớp)
+    memory_log(id, user_id, action, detail, ts)
+    KINDS = fact | pref | project | decision | note
+
+7.3 Chống trùng
+
+Trước khi ghi, so với 40 bản ghi gần nhất cùng user bằng Jaccard trên tập từ.
+Tỷ lệ trùng >= MEMORY_DEDUPE_RATIO (0.92) → không ghi, chỉ cập nhật used_at.
+Mục đích: 10 lần nói "tôi tên Nam" không tạo ra 10 dòng rác trong prompt.
+
+7.4 Khi nào bật vector search
+
+MẶC ĐỊNH TẮT. FTS5 đủ tốt cho < 100.000 ghi chú, chạy 0 đồng, không thêm dependency.
+
+Bật (MEMORY_EMBED=1) khi bạn QUAN SÁT thấy: hỏi "kênh tôi làm chủ đề gì" mà nó không
+tìm ra dù đã ghi rõ → đó là dấu hiệu FTS hụt vì khác từ. Lúc đó mới thêm lớp cosine.
+Đừng bật trước rồi tự hào "có vector DB" — nó chỉ làm chậm và thêm chỗ hỏng.
+
+7.5 user_id là bắt buộc
+
+Mọi hàm memory đều nhận user_id. Không có user_id → không đọc, không ghi. Server set
+memory.current_user (contextvars) trước khi gọi tool, nên tool note_save/note_search
+biết đang phục vụ ai. Thiếu cái này = bot nhớ lẫn giữa các user = thảm hoạ.
+
+--------------------------------------------------------------------------------
+8. BOT TELEGRAM + ĐA NGÔN NGỮ (vi / en / zh)
+--------------------------------------------------------------------------------
+
+8.1 Kiến trúc bot — file nào làm gì
+
+| File            | Việc |
+|-----------------|------|
+| bot/main.py     | load .env (không cần python-dotenv), set my_commands, infinity_polling, tự retry khi mạng rớt |
+| bot/config.py   | MỌI con số: giá điểm, thưởng, invite, chống spam, DB path. Sửa ở đây, không sửa rải rác |
+| bot/i18n.py     | t(lang, key, **kw), detect(tg_code), lang_name, missing_keys, startup_check |
+| bot/locales/*.json | 3 file, mỗi file 119 key |
+| bot/keyboards.py| inline keyboard — MỌI chữ đi qua t(lang, ...), không hard-code |
+| bot/handlers.py | router: command, callback, group event, gọi AI, state machine |
+| bot/repo.py     | SQLite: users, groups, messages, files, invites, tickets, topups |
+| bot/ai.py       | gọi API server; nuốt mọi lỗi mạng, trả {"ok": false} thay vì crash |
+
+Nguyên tắc: bot KHÔNG bao giờ crash vì model chết. ai.chat() bắt hết exception và trả
+cờ; handler hiển thị err.ai_offline bằng đúng ngôn ngữ user.
+
+8.2 Ba tầng menu
+
+    TẦNG 1 — Menu chính (m:main)
+      [ Mời bạn ]  [ Điểm ]
+      [ Nạp điểm ] [ Quà ngày ]
+      [ Công cụ ]  [ Nhóm ]*        (* chỉ hiện khi ở nhóm + là admin)
+      [ Chat mới ] [ Ngôn ngữ ]
+      [ Góp ý ]
+      [ Xoá dữ liệu ]
+
+    TẦNG 2 — Từng màn
+      m:invite   link ref + nút Copy + nút Share
+      m:points   điểm hiện tại + nút nạp/quà
+      m:topup    các gói (amount → points) + liên hệ admin
+      m:daily    nút "Nhận" (chỉ hiện khi chưa nhận hôm nay)
+      m:tools    4 tool nhanh: Tóm tắt / Dịch / Viết lại / Tra cứu
+      m:group    welcome, rules, banwords, antispam, stats, group lang
+      m:lang     vi / en / zh (đánh dấu ✅ cái đang dùng)
+      m:newchat  xác nhận xoá hội thoại
+      m:wipe     2 bước xác nhận rồi mới xoá
+
+    TẦNG 3 — Nhập liệu (state machine)
+      await_feedback     → user gõ góp ý → tạo ticket
+      await_tool:<name>  → user gửi nội dung cần xử lý bằng tool đó
+      await_group:<field>→ admin nhập welcome/rules/banwords cho nhóm
+
+8.3 BẢY CHỖ PHẢI DỊCH (spec gốc — đừng bỏ sót chỗ nào)
+
+| # | Chỗ | Ai render | Nếu quên |
+|---|-----|-----------|----------|
+| 1 | Chữ trên nút | keyboards.py qua t(lang,...) | Chữ đổi mà NÚT vẫn tiếng cũ (bẫy phổ biến nhất) |
+| 2 | Nội dung tin nhắn | handlers.py screen_* | Màn hình lẫn 2 thứ tiếng |
+| 3 | Toast (answer_callback_query) | handlers.py | Người dùng bấm, toast hiện sai tiếng |
+| 4 | Thông báo lỗi | err.* key | Lỗi hiện key thô hoặc tiếng Việt cho user EN |
+| 5 | /start /help | handlers.py | Lần đầu vào app đã sai tiếng |
+| 6 | Câu trả lời của AI | server.py (khoá ngôn ngữ) | Bot đổi tiếng mà AI vẫn trả tiếng Việt |
+| 7 | Menu trong nhóm | handlers.py + get_group_lang | Nhóm cài EN mà menu vẫn VI |
+
+Chỗ số 6 hay bị bỏ: giao diện đổi tiếng nhưng AI vẫn trả lời tiếng Việt, vì lang
+không được truyền vào /chat. Đã xử lý: bot/ai.chat() gửi lang, server chèn khoá
+"Reply ONLY in ..." ở cuối system prompt.
+
+8.4 Locale — 119 key × 11 nhóm
+
+| Nhóm | Số key | Ví dụ |
+|------|--------|-------|
+| btn | 28 | btn.invite, btn.points, btn.back, btn.wipe_really |
+| screen | 43 | screen.main.title, screen.invite.body, screen.group.antispam.body |
+| toast | 12 | toast.lang_changed, toast.only_admin, toast.cancelled |
+| group | 9 | group.antispam.on, group.welcome_default |
+| tool | 9 | tool.summarize, tool.translate, tool.rewrite, tool.lookup |
+| lang | 6 | lang.vi, lang.en, lang.zh, lang.name.vi... |
+| err | 5 | err.ai_offline, err.no_points, err.too_fast |
+| state | 3 | state.prompt.group, state.prompt.feedback |
+| daily | 2 | daily.claimed, daily.ready |
+| help | 1 | help.body |
+| menu | 1 | menu.title |
+
+Kiểm tra bất cứ lúc nào:
+    python3 -c "import sys;sys.path.insert(0,'.');from bot import i18n;i18n.startup_check()"
+→ in "i18n OK — 119 key × 3 ngôn ngữ" là đủ. Bot cũng tự chạy check này lúc khởi động.
+
+8.5 Hàm t() và chuỗi fallback
+
+    t(lang, key, **kw)
+      lang không hợp lệ (vd "fr") → dùng "vi"
+      thiếu key ở lang phụ → rơi về vi
+      thiếu cả ở vi → trả về chính KEY (để dev thấy), log warning
+      thiếu biến trong chuỗi → giữ nguyên {placeholder}, KHÔNG crash
+
+Dùng _SafeDict để format_map không ném KeyError. Nghĩa là: một biến thiếu thì câu
+vẫn gửi được (hơi xấu) thay vì bot chết giữa chừng.
+
+8.6 Đổi ngôn ngữ — 4 bước ĐÚNG THỨ TỰ
+
+Callback lang:set:<code> làm đúng 4 việc này, sai thứ tự là lỗi:
+
+  1) Kiểm tra quyền: nếu là nhóm → phải là admin (nếu không: toast only_admin)
+  2) Lưu: repo.set_user_lang(uid, new) hoặc repo.set_group_lang(chat_id, new)
+  3) Toast bằng NGÔN NGỮ MỚI: bot.answer_callback_query(call.id, t(new_lang, "toast.lang_changed"))
+  4) Dựng lại CẢ chữ VÀ NÚT: screen_main(new_lang, ...) rồi safe_edit()
+
+Bước 4 là chỗ chết người: rất nhiều bot chỉ sửa text mà quên dựng lại inline keyboard
+→ chữ trong tin nhắn đổi sang EN nhưng nút vẫn "Mời bạn / Điểm". Đã xử lý đúng.
+
+8.7 Callback data table (đầy đủ — dùng khi thêm nút mới)
+
+    noop                        không làm gì (nút đang chọn, có dấu ✅)
+    lang:set:{vi|en|zh}         đổi ngôn ngữ
+    m:main                      về menu chính
+    m:invite / m:points         mời bạn / điểm
+    m:topup / m:daily           nạp / quà ngày
+    m:tools / m:group           công cụ / quản lý nhóm
+    m:newchat / m:lang          chat mới / đổi tiếng
+    m:feedback / m:wipe         góp ý / xoá dữ liệu
+    act:copy:invite             copy link mời
+    act:daily:claim             nhận quà ngày
+    act:topup:{p1|p2|p3}        chọn gói nạp
+    act:tool:{summarize|translate|rewrite|lookup}
+    act:newchat:yes             xác nhận chat mới
+    act:wipe:confirm            xoá bước 1
+    act:wipe:confirm2           xoá bước 2 (mới thật sự xoá)
+    act:feedback:start          bắt đầu góp ý
+    act:antispam:toggle         bật/tắt chống spam nhóm
+    g:welcome / g:rules / g:banwords    admin nhập nội dung
+    g:antispam / g:stats / g:lang       xem/bật / thống kê / tiếng nhóm
+
+Quy ước đặt tên (giữ khi thêm mới):
+    m:*    = điều hướng (màn hình)
+    act:*  = hành động có hiệu lực (trừ điểm, ghi DB, xoá)
+    g:*    = chỉ trong nhóm, chỉ admin
+    lang:* = ngôn ngữ
+
+8.8 State machine
+
+State lưu trong bảng users (state, state_data, state_at) — KHÔNG trong RAM, để restart
+bot vẫn không mất trạng thái.
+
+    await_feedback       → user gõ góp ý → repo.create_ticket() → báo admin
+    await_tool:<tool>    → user gửi nội dung → gọi AI với skill ép
+    await_group:<field>  → admin gõ nội dung → repo.group_set(chat_id, field, text)
+
+Tự hết hạn sau STATE_TIMEOUT (600s = 10 phút) → clear_state, tránh user kẹt mãi.
+/cancel → clear_state ngay.
+
+8.9 Chế độ nhóm (group mode)
+
+- Ngôn ngữ RIÊNG cho từng nhóm (groups.lang), độc lập với ngôn ngữ cá nhân user.
+- Chỉ admin nhóm mới đổi được ngôn ngữ nhóm / sửa welcome / rules / banwords
+  (tg_admin() gọi getChatMember, không tin vào việc user tự khai).
+- Chống spam: GROUP_SPAM_LIMIT (6 tin) trong GROUP_SPAM_WINDOW (10 giây) → xoá + cảnh báo.
+- Banwords: so khớp không dấu → xoá tin + tăng banned_cnt.
+- Welcome: template có {name} và {group}; nếu template hỏng (thiếu biến) thì gửi nguyên
+  văn thay vì crash — đã xử lý bằng try/except quanh .format().
+- Trong nhóm, bot chỉ trả lời khi được @mention hoặc reply vào tin của bot (_mentioned()).
+
+8.10 Thêm ngôn ngữ thứ 4 (vd Thái "th") = 4 bước
+
+  1) Copy bot/locales/en.json → bot/locales/th.json, dịch đủ 119 key (giữ NGUYÊN key)
+  2) bot/i18n.py: LANGS = ("vi","en","zh","th"), LANG_NAME["th"] = "Thai"
+  3) bot/i18n.py detect(): thêm `if c.startswith("th"): return "th"`
+  4) bot/keyboards.py kb_lang() + kb_lang_current(): thêm nút "th"
+  5) core/prompt.py LANG_NAME: thêm "th": "Thai (ภาษาไทย)"
+  → Kiểm tra: python3 -c "...i18n.startup_check()" phải pass, và bấm thử trong bot.
+
+Đừng quên bước 5. Thiếu nó thì giao diện đổi sang Thái nhưng AI vẫn trả lời tiếng Việt.
+
+8.11 Bẫy i18n (đã gặp / dễ gặp)
+
+| Bẫy | Triệu chứng | Xử lý |
+|-----|-------------|-------|
+| Đổi lang mà không dựng lại keyboard | Chữ đổi, nút không đổi | Luôn gọi screen_* + kb_* với lang mới |
+| Hard-code 1 chuỗi trong handlers | Màn hình lẫn 2 tiếng | grep tìm chuỗi tiếng Việt trong .py (ngoài comment) |
+| Thiếu key ở en/zh | Rơi về vi (không crash nhưng lẫn tiếng) | startup_check() mỗi lần deploy |
+| JSON sai dấu phẩy | Cả file locale không load → toàn bộ về key thô | json.loads trong CI/trước khi restart |
+| Placeholder sai tên ({name} vs {ten}) | Chuỗi giữ nguyên {name} | _SafeDict giữ lại, nhưng phải sửa bằng mắt |
+| Dịch máy không soát | Câu cụt, sai nghiệp vụ | Đọc lại 119 key bằng mắt 1 lần, sau đó chỉ sửa khi thêm key |
+| Gửi tin dài > 4096 ký tự | Telegram 400 | send_long() chia 4000 ký tự |
+
+--------------------------------------------------------------------------------
+9. LUỒNG 1 REQUEST (chi tiết)
+--------------------------------------------------------------------------------
+
+    User gõ tin trong Telegram
+        │
+    handlers.on_message
+        ├─ ensure_user(), rate_ok() (6s/user), bump_msg_count()
+        ├─ lang = repo.get_user_lang() (hoặc group lang nếu ở nhóm)
+        ├─ history = repo.history(uid, 12)
+        ▼
+    bot/ai.chat(user_id, text, lang, user_name, skill, history)
+        │  POST {AI_URL}/chat  +  Authorization: Bearer CRAZYTOP_TOKEN
+        ▼
+    app/server.py /chat
+        ├─ _auth()  (nếu CRAZYTOP_TOKEN rỗng thì bỏ qua xác thực)
+        ├─ model = body.model or pick_model(message)      # 3b hay 7b
+        ├─ sk = [skill ép] hoặc skills.pick(message)      # Ring 1
+        ├─ mem = memory.search(message, user_id)          # Ring 3
+        ├─ sys = build_system_prompt(lang, sk, mem, name) # Ring 0 + lang lock
+        ├─ messages = [system] + history + [user]
+        │
+        ├─ LOOP (tối đa MAX_TOOL_ROUNDS = 6):
+        │     r = ollama /api/chat (tools=TOOL_SPECS, num_ctx, keep_alive)
+        │     nếu r.tool_calls: chạy call_tool() → append role=tool → lặp
+        │     nếu không: break
+        │
+        ├─ memory.add(...) nếu save_memory (ghi fact/note quan trọng)
+        └─ trả {"answer", "model", "skills", "trace"}
+        ▼
+    bot: send_long() chia 4000 ký tự, lưu history vào DB, xoá state
+    Nếu ok=false → gửi t(lang, "err.ai_offline") — không crash, không lộ lỗi kỹ thuật
+
+trace là gì: danh sách tool đã gọi trong lượt đó. Dùng để debug "vì sao nó trả lời
+sai" — xem nó có gọi fetch_url không, hay bịa luôn.
+
+--------------------------------------------------------------------------------
+10. CÀI ĐẶT
+--------------------------------------------------------------------------------
+
+10.1 Yêu cầu VPS
+
+| RAM   | Model chạy được        | Ghi chú |
+|-------|------------------------|---------|
+| 4 GB  | 3b Q4 (chật)           | Phải có swap 4GB, num_ctx 4096 |
+| 8 GB  | 3b thoải mái, 7b Q4 chật| Cấu hình khuyến nghị cho Tier 1 |
+| 16 GB | 7b thoải mái           | MODEL_BIG=qwen2.5:7b |
+| 24 GB | 7b + dư cho tool        | ARM Ampere A1 free tier của Oracle |
+
+CPU: 3b Q4 trên 4 vCPU ~ 8-15 tok/s (đủ cho caption/script). 7b Q4 trên 4 vCPU
+~ 3-6 tok/s (chậm, chỉ dùng khi cần suy luận). Không có GPU vẫn chạy được.
+
+10.2 Cài bằng script (khuyến nghị)
+
+    # upload pack lên VPS trước (scp/rsync), vào thư mục pack:
+    sudo bash deploy/install.sh
+
+Script làm: apt packages (python3-venv, unrar, 7z, ffmpeg, sqlite3) → tạo user
+crazytop + /opt/crazytop → swap nếu RAM < 9GB → venv + pip install → cài Ollama →
+pull qwen2.5:3b (+7b nếu RAM ≥ 15GB) → tạo .env + sinh CRAZYTOP_TOKEN → cài 2 systemd
+unit. Chạy lại nhiều lần không hỏng, không xoá data/.
+
+Sau đó chỉ còn 3 việc tay (script in ra cuối):
+  1) sudo nano /opt/crazytop/.env  → điền BOT_TOKEN, ADMIN_CHAT_ID
+  2) sudo systemctl enable --now crazytop && curl -s localhost:8100/health
+  3) sudo systemctl enable --now crazytop-bot
+
+10.3 Cài tay (nếu không dùng script)
+
+    # 1. user + thư mục
+    sudo adduser --system --group --home /opt/crazytop --shell /usr/sbin/nologin crazytop
+    sudo mkdir -p /opt/crazytop/{data,logs,secrets}
+    sudo chown -R crazytop:crazytop /opt/crazytop
+
+    # 2. swap (nếu RAM <= 8GB)
+    sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile
+    sudo mkswap /swapfile && sudo swapon /swapfile
+    echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+
+    # 3. ollama + model
+    curl -fsSL https://ollama.com/install.sh | sh
+    ollama pull qwen2.5:3b
+    # ollama pull qwen2.5:7b      # chỉ khi RAM >= 16GB
+
+    # 4. python
+    cd /opt/crazytop
+    sudo -u crazytop python3 -m venv .venv
+    sudo -u crazytop .venv/bin/pip install -U pip
+    sudo -u crazytop .venv/bin/pip install -r requirements.txt
+
+    # 5. env
+    sudo cp .env.example .env
+    sudo chmod 600 .env && sudo chown crazytop:crazytop .env
+    sudo -u crazytop python3 -c "import secrets;print(secrets.token_urlsafe(32))"
+    # dán vào CRAZYTOP_TOKEN= trong .env
+
+    # 6. service
+    sudo cp deploy/crazytop.service deploy/crazytop-bot.service /etc/systemd/system/
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now crazytop
+    sudo systemctl enable --now crazytop-bot
+
+10.4 Biến .env quan trọng nhất (bảng)
+
+| Biến | Mặc định | Ghi chú |
+|------|----------|---------|
+| BOT_TOKEN | (trống) | BẮT BUỘC. Thiếu là bot exit ngay |
+| ADMIN_CHAT_ID | 0 | nhận feedback/topup. Lấy ở @userinfobot |
+| CRAZYTOP_TOKEN | (tự sinh) | phải KHỚP giữa server và bot |
+| AI_URL | http://127.0.0.1:8100 | bot gọi server |
+| MODEL_SMALL / MODEL_BIG | qwen2.5:3b / 7b | nếu chỉ có 3b: đặt CẢ HAI = 3b |
+| OLLAMA_NUM_CTX | 4096 | tăng lên 8192 chỉ khi RAM dư; tăng là chậm + dễ swap |
+| OLLAMA_KEEP_ALIVE | 30m | =0 là mỗi lần hỏi load lại model (chậm 5-20s) |
+| MAX_TOOL_ROUNDS | 6 | chặn vòng lặp tool |
+| TOOL_ALLOW_SHELL | 0 | để 0. Bật = rủi ro |
+| COST_PER_MESSAGE | 1 | kinh tế của BẠN, đừng copy của bot khác |
+| INVITE_VALID_MIN_MESSAGES | 3 | bạn định nghĩa "dùng thật" là mấy lượt |
+
+10.5 Hai service
+
+    crazytop.service       API server, bind 127.0.0.1:8100 (KHÔNG ra ngoài)
+    crazytop-bot.service   bot Telegram, gọi 127.0.0.1:8100
+
+Bind 127.0.0.1 là cố ý: API chứa tool có thể đọc file, không được lộ ra internet.
+Muốn gọi từ máy khác → dùng nginx + TLS + IP allowlist (mục 10.7).
+
+10.6 Năm bẫy Oracle Cloud (đọc trước khi mở port)
+
+1. Mở port phải mở HAI chỗ: Security List / NSG trên web Oracle VÀ iptables/ufw trong
+   máy. Quên cái thứ 2 → bot chạy ngon trong máy nhưng không ai vào được.
+   Ubuntu trên Oracle mặc định có iptables chặn:
+     sudo iptables -I INPUT 6 -p tcp --dport 80 -j ACCEPT
+     sudo netfilter-persistent save
+2. Chọn image đúng kiến trúc: Ampere A1 = aarch64. Chọn nhầm x86 image trên ARM
+   instance = không boot. Và một số package (py7zr, pycryptodome) phải có wheel aarch64.
+3. Instance free idle lâu có thể bị thu hồi. Chạy cron/worker đều đặn (bot 24/7 là đủ).
+4. Boot volume mặc định 46GB. Ollama + 2 model ~ 6-8GB, còn dư. Đừng để /var/log phình.
+5. Free tier có giới hạn băng thông ra (10TB/tháng) — với bot thì không bao giờ chạm,
+   nhưng nếu bạn cho tool tải video lớn thì cần để ý.
+
+10.7 nginx + TLS (chỉ khi cần gọi API từ ngoài)
+
+    server {
+        listen 443 ssl http2;
+        server_name api.tenban.com;
+        ssl_certificate     /etc/letsencrypt/live/api.tenban.com/fullchain.pem;
+        ssl_certificate_key /etc/letsencrypt/live/api.tenban.com/privkey.pem;
+
+        # CHỈ cho IP của bạn — đừng mở public
+        allow 1.2.3.4;
+        deny all;
+
+        location / {
+            proxy_pass http://127.0.0.1:8100;
+            proxy_set_header Host $host;
+            proxy_read_timeout 300s;      # tool chậm cần timeout dài
+        }
+    }
+
+proxy_read_timeout 300s là bắt buộc: request có tool loop dễ vượt 60s mặc định →
+504 và bạn tưởng "model chết".
+
+10.8 Cập nhật code về sau
+
+    # cách an toàn
+    cd /opt/crazytop
+    cp -r . /opt/crazytop.bak.$(date +%F)
+    # upload/git pull bản mới (KHÔNG ghi đè .env và data/)
+    sudo systemctl restart crazytop crazytop-bot
+    curl -s localhost:8100/health
+
+Đừng bao giờ ghi đè: .env, data/*.sqlite3, secrets/. Mất .env = mất token, mất
+data = mất điểm/invite của user.
+
+--------------------------------------------------------------------------------
+11. KIỂM TRA (checklist sau mỗi lần deploy)
+--------------------------------------------------------------------------------
+
+11.0 Chạy test tự động TRƯỚC khi deploy (30 giây, không cần mạng)
+
+    cd crazytop-tier1
+    bash tests/run_all.sh
+    # → "TẤT CẢ ĐỀU QUA — 386 mục kiểm", mã thoát 0
+
+    Có 3 bộ test, không cần Telegram / Ollama / internet (test tự dựng server giả):
+
+    | File | Kiểm gì | Số mục |
+    |------|---------|--------|
+    | tests/test_all.py      | Ring 0+1+3, i18n 3 ngôn ngữ, 9 tool (SSRF, zip-bomb, path traversal), repo DB | 272 |
+    | tests/test_server.py   | API server + vòng lặp tool ≤6 lượt, chống vượt giới hạn (Ollama giả) | 43 |
+    | tests/test_bot_flow.py | Bấm thật qua từng màn bot: /start, đổi ngôn ngữ, nhóm, callback | 71 |
+
+    Quy tắc: SỬA CODE XONG PHẢI CHẠY LẠI. Test đỏ thì không deploy.
+    Thư mục tạm tests/_* do test sinh ra được script tự dọn.
+
+11.1 Server & model
+
+    curl -s localhost:8100/health
+    # → {"ok":true,"models":["qwen2.5:3b",...],"version":"2.1"}
+    # ok:false → Ollama chưa chạy: systemctl status ollama
+
+11.2 Skill registry
+
+    curl -s localhost:8100/skills | python3 -m json.tool | head -30
+    # → thấy name/title/triggers/tools/priority của 5 skill
+
+11.3 Chat thử
+
+    TOKEN=$(grep CRAZYTOP_TOKEN /opt/crazytop/.env | cut -d= -f2)
+    curl -s -X POST localhost:8100/chat \
+      -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+      -d '{"message":"Viết cho tôi 3 hook video bóng đá","lang":"vi","user_id":1}'
+    # → answer có nội dung. Nếu answer rỗng: xem journalctl -u crazytop -n 50
+
+11.4 Bot — bấm qua 8 màn (làm 1 lần sau khi cài)
+
+    [ ] /start      → hiện menu đúng tiếng (lần đầu: Telegram language_code)
+    [ ] Mời bạn     → có link ref, nút Copy chạy
+    [ ] Điểm        → số điểm đúng, chưa âm
+    [ ] Quà ngày    → nhận được 1 lần/ngày, hôm sau mới nhận lại
+    [ ] Ngôn ngữ    → đổi vi→en: CHỮ VÀ NÚT đều đổi (kiểm tra kỹ cái này)
+    [ ] Công cụ     → bấm Tóm tắt → bot hỏi nội dung → gửi text → có kết quả
+    [ ] Góp ý       → gửi 1 câu → ADMIN_CHAT_ID nhận được
+    [ ] Xoá dữ liệu → 2 bước xác nhận → hội thoại sạch
+
+    Trong nhóm (thêm bot vào 1 nhóm test):
+    [ ] /menu       → có nút Nhóm (chỉ admin thấy)
+    [ ] Đổi tiếng nhóm → menu nhóm đổi, KHÔNG ảnh hưởng chat riêng
+    [ ] Gõ 7 tin trong 10s → bị xoá + cảnh báo (antispam)
+
+11.5 i18n
+
+    cd /opt/crazytop
+    .venv/bin/python3 -c "import sys;sys.path.insert(0,'.');from bot import i18n;i18n.startup_check()"
+    # → "i18n OK — 119 key × 3 ngôn ngữ"
+
+11.6 Lỗi thường gặp → nguyên nhân (bảng tra)
+
+| Triệu chứng | Nguyên nhân thật | Xử lý |
+|-------------|------------------|-------|
+| Bot không trả lời gì | Polling chết / sai token | journalctl -u crazytop-bot -n 50 |
+| "AI offline" mọi lúc | server 8100 chết hoặc AI_TOKEN lệch | curl /health; so CRAZYTOP_TOKEN 2 bên |
+| AI trả lời sai tiếng | lang không truyền / thiếu LANG_NAME | kiểm tra ai.chat() có gửi lang |
+| Chữ đổi mà nút không đổi | không dựng lại keyboard | gọi kb_* với lang mới |
+| Model "quên mình là ai" | tool output quá dài, mất system prompt | kiểm tra _clip() + num_ctx |
+| Trả lời cực chậm (30s+) | 7b trên CPU / keep_alive=0 | MODEL_BIG=3b; OLLAMA_KEEP_ALIVE=30m |
+| RAR không mở được | thiếu unrar/unar | apt install unrar-free unar |
+| Bot trả lời 2 lần | chạy 2 instance (service + tay) | systemctl stop; pkill theo PID |
+| 409 Conflict | có 2 poller cùng token | chỉ chạy 1 nơi |
+| Toast hiện "btn.back" | thiếu key trong vi.json | startup_check() chỉ ra key thiếu |
+
+--------------------------------------------------------------------------------
+12. ĐƯỜNG TRAIN (chỉ khi thật cần)
+--------------------------------------------------------------------------------
+
+12.1 Khi nào KHÔNG train
+
+- Muốn nó biết thêm dữ kiện → RAG/memory (Ring 3), không phải train.
+- Muốn nó làm được việc mới → viết skill .md (Ring 1).
+- Muốn nó gọi được tool mới → Ring 2.
+- Muốn nó "thông minh hơn" nói chung → đổi model to hơn, train không cứu.
+
+12.2 Ba tín hiệu nên train (chỉ 3 cái này)
+
+1. Đúng nội dung nhưng SAI GIỌNG (không giống văn bạn viết) → LoRA.
+2. Đúng nội dung nhưng SAI FORMAT (không ra đúng template) → LoRA.
+3. Bạn copy-paste cùng 1 loại yêu cầu 3 lần/tuần → viết skill trước, nếu skill không
+   đủ thì mới LoRA.
+
+12.3 LoRA — thông số thực tế
+
+Chạy ở MÁY CÓ GPU (không chạy trên VPS CPU):
+
+    pip install unsloth trl peft datasets
+    python training/lora_unsloth.py
+
+| Tham số | Giá trị | Ghi chú |
+|---------|---------|---------|
+| base | Qwen2.5-3B-Instruct | hoặc 7B nếu GPU >= 16GB |
+| r (rank) | 16 | 8 nếu data < 500 mẫu, 32 nếu > 5000 |
+| alpha | 32 | thường = 2×r |
+| lr | 2e-4 | LoRA chịu lr cao hơn full FT |
+| epochs | 2-3 | quá 3 là học thuộc |
+| batch | 2 × grad_accum 4 | 3B vừa 12GB VRAM |
+| max_seq | 2048 | |
+| data | 1.000–5.000 mẫu | dưới 500 mẫu: đừng train, viết skill |
+
+Chi phí thật: thuê 4090 ~$0.4/h, 1.000 mẫu × 2 epoch ≈ 1.5-2h ≈ $1. Trên máy nhà
+với 3060 Ti: ~4-6h, tiền điện không đáng kể.
+
+12.4 Tỷ lệ ngôn ngữ trong data SFT: 60% Việt / 40% Anh
+
+Lý do: SFT 100% tiếng Anh → khi gặp câu Việt mơ hồ, model lệch sang trả lời tiếng Anh.
+SFT 100% tiếng Việt → mất khả năng suy luận tiếng Anh (đa số benchmark/kiến thức là Anh).
+60/40 là tỷ lệ an toàn đã kiểm chứng trong thực tế.
+
+12.5 CPT (continue pretraining) — chỉ khi thật cần tiếng Việt tự nhiên hơn
+
+Lấy Qwen2.5-3B → đổ 1-2B token tiếng Việt sạch (báo, truyện, transcript của bạn) →
+rồi mới LoRA. Chi phí: thuê A100 ~$1.5/h × 20-40h = $30-60.
+
+CHỈ làm khi: bạn đã có corpus > 500MB text sạch. Không có corpus thì CPT vô nghĩa,
+giống như nấu phở mà không có thịt.
+
+12.6 Sau khi train xong — KHÔNG đổi code
+
+    # 1. convert LoRA → GGUF (script trong training/, hoặc llama.cpp convert_lora_to_gguf.py)
+    # 2. tạo model trong Ollama
+    ollama create crazytop-lora:3b -f Modelfile.lora
+    # 3. sửa .env
+    MODEL_SMALL=crazytop-lora:3b
+    MODEL_BIG=crazytop-lora:3b
+    # 4. restart
+    sudo systemctl restart crazytop
+
+Không sửa 1 dòng Python nào. Đây là lý do kiến trúc này bền: model là bộ phận thay được.
+
+12.7 Bẫy train
+
+| Bẫy | Hậu quả | Tránh |
+|-----|---------|-------|
+| Train 200 mẫu | Nó học thuộc, hỏng khả năng nói chung | < 500 mẫu: viết skill thay vì train |
+| 5+ epoch | Catastrophic forgetting, trả lời câu nào cũng như quảng cáo | 2-3 epoch |
+| Template train ≠ template chạy | Model "ngơ" đúng lúc cần khôn | Dùng CHUNG 1 template (core/prompt.py) cho cả 2 |
+| SFT 100% 1 ngôn ngữ | Lệch ngôn ngữ | 60/40 |
+| Train trên data lẫn rác | Học luôn lỗi chính tả của bạn | Lọc tay 200 mẫu đầu, chuẩn hoá xưng hô |
+| Đổi Ring 0 sau khi train | LoRA lệch, chất lượng tụt | Đóng băng Ring 0 trước khi train |
+
+--------------------------------------------------------------------------------
+13. MỞ RỘNG — bảng "muốn gì làm gì"
+--------------------------------------------------------------------------------
+
+| Muốn | Làm gì | Cần train? |
+|------|--------|------------|
+| Thêm 1 loại nội dung (vd: kịch bản podcast) | tạo skills/podcast_script.md | Không |
+| Nó nhớ sở thích của bạn | đã có (Ring 3) — dùng note_save hoặc nói rõ trong chat | Không |
+| Điều khiển nhà (MQTT/Home Assistant) | thêm tool mqtt_publish trong app/tools.py | Không |
+| Điều khiển điện thoại (ADB) | thêm tool adb_shell (allowlist lệnh) | Không |
+| Đọc file Excel/CSV của bạn | thêm tool read_table (pandas hoặc csv) | Không |
+| Tự đăng bài lên FB Page | thêm tool fb_post (Graph API + token) | Không |
+| Nói giọng bạn | LoRA trên transcript giọng bạn + TTS riêng | Có (LoRA) |
+| Nhanh hơn gấp 3 | đổi sang model nhỏ hơn, hoặc thêm GPU | Không |
+| Thông minh hơn hẳn | đổi MODEL_BIG sang 14B/32B (cần RAM/GPU) | Không |
+| Dùng trên điện thoại | bot Telegram đã đủ; hoặc PWA gọi API | Không |
+| Nhiều người dùng | thêm auth theo user + rate limit + queue | Không |
+
+Nguyên tắc: NẾU CÓ THỂ LÀM BẰNG SKILL HOẶC TOOL, THÌ ĐỪNG TRAIN.
+
+--------------------------------------------------------------------------------
+14. CÂU HỎI CÒN TREO (phiên sau phải hỏi bạn, không tự đoán)
+--------------------------------------------------------------------------------
+
+1. VPS: ARM (Ampere A1) hay x86? RAM bao nhiêu? Ubuntu version?
+2. Chốt model: chỉ 3b, hay có 7b? (ảnh hưởng MODEL_BIG và RAM)
+3. Có domain riêng cho API không, hay chỉ dùng nội bộ (127.0.0.1)?
+4. Đã có GITHUB_TOKEN (PAT read-only) và Google Service Account JSON chưa?
+5. Client gọi API ngoài bot là gì: script Python trên Windows (D:\JARVIS_AI),
+   app Android, hay chỉ bot Telegram?
+6. Ước lượng data SFT: bạn có bao nhiêu script/caption cũ? (dưới 500 mẫu thì
+   đừng train — viết skill thay thế)
+
+Có 6 câu trả lời này là phiên sau chạy tiếp không hỏi lại gì.
+
+--------------------------------------------------------------------------------
+15. NGUYÊN TẮC KHÔNG ĐƯỢC VI PHẠM (12 điều)
+--------------------------------------------------------------------------------
+
+1. Chỉ MỘT system message. Không bao giờ gửi 2 role=system.
+2. Marker [BEGIN PROMPT]/[END PROMPT] phải đứng riêng 1 dòng.
+3. Khoá ngôn ngữ luôn ở CUỐI system prompt.
+4. Ring 0 đóng băng trước khi train. Sửa Ring 0 = bump version + train lại.
+5. Mọi output tool phải qua _clip(). Không có ngoại lệ.
+6. MAX_TOOL_ROUNDS ≤ 6. Không có vòng lặp vô hạn.
+7. TOOL_ALLOW_SHELL = 0. Chỉ bật khi thật hiểu rủi ro.
+8. API bind 127.0.0.1. Không bao giờ bind 0.0.0.0 mà không có nginx + auth.
+9. .env quyền 600, không commit, không gửi qua chat, không đưa vào prompt.
+10. Mọi chữ hiển thị cho user phải đi qua t(lang, ...). Không hard-code.
+11. Đổi ngôn ngữ = dựng lại CẢ text VÀ keyboard.
+12. Không ghi đè .env và data/*.sqlite3 khi cập nhật code.
+
+================================================================================
+HẾT. Phiên sau đọc mục 0 → 14, trả lời 6 câu ở mục 14, rồi làm tiếp từ mục 10
+(cài đặt) hoặc mục 13 (mở rộng) tuỳ bạn muốn gì.
+================================================================================
