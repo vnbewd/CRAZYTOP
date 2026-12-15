@@ -11,3 +11,6 @@ venv/
 data/
 models/
 logs/
+
+.git-credentials
+.gitconfig
