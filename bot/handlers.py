@@ -13,8 +13,11 @@
 from __future__ import annotations
 
 import logging
+import os
+import re
 import time
 from collections import defaultdict, deque
+from pathlib import Path
 
 from telebot import TeleBot
 from telebot.types import CallbackQuery, Message
@@ -44,6 +47,9 @@ def invite_link(uid: int) -> str:
 _last_call: dict[int, float] = {}
 _admin_cache: dict[tuple[int, int], tuple[float, bool]] = {}
 _spam: dict[tuple[int, int], deque] = defaultdict(deque)
+# file người dùng vừa gửi: uid -> (thời điểm, {path, name, kind}) để hỏi tiếp không cần gửi lại
+_last_upload: dict[int, tuple[float, dict]] = {}
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".heif", ".tiff"}
 
 
 # ---------------------------------------------------------------- helpers
@@ -585,17 +591,16 @@ def register(bot: TeleBot) -> None:
         repo.ensure_user(uid, m.from_user.username or "", m.from_user.first_name or "")
         grp = m.chat.type in ("group", "supergroup")
         lang = ctx_lang(m.chat.id, uid, grp)
+        if grp and not _mentioned(m):
+            return
         doc = m.document
         if doc:
             try:
                 info = bot.get_file(doc.file_id)
-                path = info.file_path or ""
-                repo.add_file(uid, doc.file_name or "file", path)
+                repo.add_file(uid, doc.file_name or "file", info.file_path or "")
             except Exception:  # noqa: BLE001
                 pass
-        if grp and not _mentioned(m):
-            return
-        bot.reply_to(m, t(lang, "err.empty") + "\n\n" + t(lang, "menu.hint"))
+        _handle_upload(bot, m, lang, grp)
 
     # ------------------------------------------------------------ text
     @bot.message_handler(content_types=["text"])
@@ -663,7 +668,7 @@ def register(bot: TeleBot) -> None:
 # ---------------------------------------------------------------- internals
 
 def _mentioned(m: Message) -> bool:
-    text = (m.text or "")
+    text = (m.text or m.caption or "")
     if ME and f"@{ME.username}".lower() in text.lower():
         return True
     r = m.reply_to_message
@@ -711,15 +716,124 @@ def _moderate(bot: TeleBot, m: Message) -> bool:
     return False
 
 
-def _answer_with_ai(bot: TeleBot, m: Message, lang: str, grp: bool, skill: str | None = None) -> None:
+def _safe_name(name: str) -> str:
+    """Tên file do người dùng đặt → bỏ mọi ký tự lạ, không cho thoát thư mục."""
+    base = os.path.basename(str(name or "file"))
+    base = re.sub(r"[^\w.\- ]+", "_", base, flags=re.UNICODE).strip(" ._")
+    return (base or "file")[:80]
+
+
+def _download(bot: TeleBot, file_id: str, dest: Path) -> bool:
+    """Tải file Telegram về máy. Trả False nếu rỗng/lỗi."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    info = bot.get_file(file_id)
+    raw = bot.download_file(info.file_path)
+    if not raw:
+        return False
+    dest.write_bytes(raw)
+    return dest.exists() and dest.stat().st_size > 0
+
+
+def _remember_upload(uid: int, path: str, name: str, kind: str) -> None:
+    _last_upload[uid] = (time.time(), {"path": path, "name": name, "kind": kind})
+
+
+def _upload_hint(uid: int) -> str:
+    """Nhắc model rằng file vừa gửi vẫn còn → hỏi tiếp được mà không phải gửi lại."""
+    hit = _last_upload.get(uid)
+    if not hit:
+        return ""
+    ts, info = hit
+    if time.time() - ts > config.UPLOAD_TTL_SECONDS:
+        _last_upload.pop(uid, None)
+        return ""
+    tool = "see_image" if info.get("kind") == "image" else "read_document"
+    return (
+        f"[Ngữ cảnh: người dùng vừa gửi '{info.get('name')}' (đường dẫn {info.get('path')}). "
+        f"Nếu cần xem lại nội dung, gọi tool {tool} với path='{info.get('path')}'.]"
+    )
+
+
+def _handle_upload(bot: TeleBot, m: Message, lang: str, grp: bool) -> None:
+    """Ảnh → model thị giác; file (nén/tài liệu/text) → đọc nội dung rồi trả lời.
+
+    Điểm trừ giống 1 lượt chat; nếu không đọc được thì hoàn lại điểm.
+    """
     uid = m.from_user.id
-    text = (m.text or "").strip()
-    if not text:
+    photo = m.photo[-1] if getattr(m, "photo", None) else None
+    doc = getattr(m, "document", None)
+    if not photo and not doc:
+        bot.reply_to(m, t(lang, "err.file_unsupported"))
         return
+
+    name = (doc.file_name if doc else "") or "photo.jpg"
+    if doc and (doc.file_size or 0) > config.FILE_MAX_MB * 1024 * 1024:
+        bot.reply_to(m, t(lang, "err.file_too_big", max=config.FILE_MAX_MB))
+        return
+
+    if not _charge(bot, m, lang, grp):
+        return
+
+    try:
+        bot.send_chat_action(m.chat.id, "typing")
+    except Exception:  # noqa: BLE001
+        pass
+
+    dest = config.UPLOAD_DIR / str(uid) / f"{int(time.time())}_{m.message_id}_{_safe_name(name)}"
+    try:
+        ok = _download(bot, photo.file_id if photo else doc.file_id, dest)
+    except Exception as e:  # noqa: BLE001 — mạng Telegram chập chờn
+        log.warning("Tải file lỗi: %s", e)
+        ok = False
+    if not ok:
+        repo.add_points(uid, config.COST_PER_MESSAGE)      # không đọc được → trả điểm
+        bot.reply_to(m, t(lang, "err.file_read"))
+        return
+
+    try:
+        rel = dest.relative_to(config.WORKDIR).as_posix()
+    except ValueError:
+        rel = str(dest)
+
+    caption = (m.caption or "").strip()
+    kind = "image" if photo or dest.suffix.lower() in IMAGE_EXT else "file"
+    try:
+        if kind == "image":
+            res = ai.vision(rel, caption, lang, uid, m.from_user.first_name or "")
+        else:
+            res = ai.read_file(rel, caption, lang, uid, m.from_user.first_name or "")
+    except Exception as e:  # noqa: BLE001
+        log.error("Xử lý file lỗi: %s", e)
+        res = {"ok": False, "error": "read_failed"}
+
+    if not res.get("ok"):
+        repo.add_points(uid, config.COST_PER_MESSAGE)
+        err = res.get("error") or ""
+        if err in ("model_unavailable", "ai_error"):
+            key = "err.ai_offline"
+        elif err == "vision_unavailable":
+            key = "err.vision_off"
+        elif err in ("unsupported", "file_not_found"):
+            key = "err.file_unsupported"
+        else:
+            key = "err.file_read"
+        bot.reply_to(m, t(lang, key))
+        return
+
+    answer = res.get("answer") or t(lang, "err.generic")
+    repo.add_message(uid, "user", f"[{'ảnh' if kind == 'image' else 'file'}: {name}] {caption}".strip())
+    repo.add_message(uid, "assistant", answer)
+    _remember_upload(uid, rel, name, kind)
+    send_long(bot, m.chat.id, answer, lang=lang)
+
+
+def _charge(bot: TeleBot, m: Message, lang: str, grp: bool) -> bool:
+    """Chống spam + trừ điểm + thưởng mời. Trả False nếu không được chạy tiếp."""
+    uid = m.from_user.id
 
     if not rate_ok(uid):
         bot.reply_to(m, t(lang, "toast.too_fast"))
-        return
+        return False
 
     if not repo.spend(uid, config.COST_PER_MESSAGE):
         bot.reply_to(m, t(lang, "toast.not_enough_points"))
@@ -728,7 +842,7 @@ def _answer_with_ai(bot: TeleBot, m: Message, lang: str, grp: bool, skill: str |
             bot.send_message(m.chat.id, tup, reply_markup=mk, parse_mode="Markdown")
         except Exception:  # noqa: BLE001
             pass
-        return
+        return False
 
     repo.bump_msg_count(uid)
     inviter, just_valid = repo.try_validate_invite(uid, config.INVITE_VALID_MIN_MESSAGES)
@@ -748,16 +862,53 @@ def _answer_with_ai(bot: TeleBot, m: Message, lang: str, grp: bool, skill: str |
                 bot.send_message(m.chat.id, f"+{config.INVITE_REWARD_POINTS} điểm từ link mời 🎉")
             except Exception:  # noqa: BLE001
                 pass
+    return True
+
+
+LINK_RE = re.compile(r"github\.com/[\w.\-]+/[\w.\-]+|(?:drive|docs)\.google\.com/", re.I)
+
+
+def _answer_with_ai(bot: TeleBot, m: Message, lang: str, grp: bool, skill: str | None = None) -> None:
+    uid = m.from_user.id
+    text = (m.text or "").strip()
+    if not text:
+        return
+
+    if not _charge(bot, m, lang, grp):
+        return
 
     try:
         bot.send_chat_action(m.chat.id, "typing")
     except Exception:  # noqa: BLE001
         pass
 
+    # dán link GitHub / Google Drive → đọc thật nội dung rồi trả lời (không để model tự bịa)
+    if LINK_RE.search(text):
+        lr = ai.link(text=text, lang=lang, user_id=uid, user_name=m.from_user.first_name or "")
+        if lr.get("ok") and lr.get("answer"):
+            repo.add_message(uid, "user", text)
+            repo.add_message(uid, "assistant", lr["answer"])
+            send_long(bot, m.chat.id, lr["answer"], lang=lang)
+            return
+        if lr.get("error") == "model_unavailable":
+            repo.add_points(uid, config.COST_PER_MESSAGE)      # không trả lời được → hoàn điểm
+            bot.reply_to(m, t(lang, "err.ai_offline"))
+            return
+        if lr.get("error") not in (None, "no_link"):
+            bot.reply_to(m, t(lang, "err.link_read"))
+            return
+        # no_link → rơi xuống chat thường
+
+    # câu hỏi tiếp về file vừa gửi: nhắc model biết file còn đó + tool để đọc lại
+    prompt = text
+    hint = _upload_hint(uid)
+    if hint:
+        prompt = f"{hint}\n\n{text}"
+
     hist = repo.history(uid, limit=12) if not grp else []
     res = ai.chat(
         user_id=uid,
-        text=text,
+        text=prompt,
         lang=lang,
         user_name=m.from_user.first_name or "",
         skill=skill,

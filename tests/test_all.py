@@ -255,10 +255,14 @@ T.ALLOW_SHELL = False
 r = run(T.call_tool("khong_ton_tai", {}))
 ck("call_tool tên lạ → lỗi gọn", isinstance(r, dict) and r.get("ok") is False, str(r)[:110])
 
-# 9 tool phải đăng ký đủ
-ck("đăng ký đủ 9 tool", len(T.MAPPING) == 9, f"({len(T.MAPPING)})")
+# 15 tool phải đăng ký đủ (11 cũ + github_repo + github_grep + gdrive_list)
+_need = {"fetch_url", "video_info", "list_archive", "extract_archive",
+         "github_read", "gdrive_read", "note_save", "note_search", "run_shell",
+         "see_image", "read_document", "github_repo", "github_grep", "gdrive_list"}
+ck("đăng ký đủ 15 tool", set(T.MAPPING) == _need, f"(thiếu {_need - set(T.MAPPING)})")
 for need in ("fetch_url", "video_info", "list_archive", "extract_archive",
-             "github_read", "gdrive_read", "note_save", "note_search", "run_shell"):
+             "github_read", "gdrive_read", "note_save", "note_search", "run_shell",
+             "github_repo", "github_grep", "gdrive_list"):
     ck(f"có tool {need}", need in T.MAPPING)
 
 # _clip: chặn output khổng lồ làm tràn context

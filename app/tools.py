@@ -31,8 +31,6 @@ SHELL_ALLOWLIST = {
     "ffmpeg", "ffprobe", "ls", "du", "df", "find", "grep", "wc",
     "python3", "yt-dlp", "7z", "unrar", "unzip",
 }
-GH_TOKEN = os.getenv("GITHUB_TOKEN", "")
-GD_CRED = os.getenv("GDRIVE_SA_JSON", "")
 NOTES_DB = Path(os.getenv("NOTES_DB", str(WORKDIR / "notes.sqlite3")))
 
 # ---------------------------------------------------------------- specs
@@ -98,14 +96,34 @@ TOOL_SPECS = [
     {
         "type": "function",
         "function": {
-            "name": "github_read",
-            "description": "Đọc một file trong repo GitHub (owner/repo + path).",
+            "name": "github_repo",
+            "description": (
+                "Đọc repo GitHub thật: thông tin repo, cây thư mục, README và các file chính; "
+                "nếu path trỏ vào 1 file thì đọc đúng file đó. Dùng khi người dùng dán link "
+                "github.com/owner/repo hoặc hỏi 'repo này có gì / code thế nào'."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "repo": {"type": "string", "description": "vd: luka0x12/Lyra"},
-                    "path": {"type": "string"},
-                    "ref": {"type": "string", "description": "nhánh/tag, mặc định main"},
+                    "repo": {"type": "string", "description": "owner/repo, vd: vnbewd/Crazytop"},
+                    "path": {"type": "string", "description": "thư mục hoặc file con (tuỳ chọn)"},
+                    "ref": {"type": "string", "description": "nhánh/tag/commit (tuỳ chọn)"},
+                },
+                "required": ["repo"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "github_read",
+            "description": "Đọc nội dung 1 file cụ thể trong repo GitHub (owner/repo + path).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "description": "vd: vnbewd/Crazytop"},
+                    "path": {"type": "string", "description": "đường dẫn file trong repo"},
+                    "ref": {"type": "string", "description": "nhánh/tag, tuỳ chọn"},
                 },
                 "required": ["repo", "path"],
             },
@@ -114,12 +132,49 @@ TOOL_SPECS = [
     {
         "type": "function",
         "function": {
-            "name": "gdrive_read",
-            "description": "Đọc nội dung một file Google Drive theo file_id (Docs/Sheets xuất ra text).",
+            "name": "github_grep",
+            "description": "Tìm một chuỗi/từ khoá trong toàn bộ code của repo công khai (tải zipball 1 lần, có cache).",
             "parameters": {
                 "type": "object",
-                "properties": {"file_id": {"type": "string"}},
-                "required": ["file_id"],
+                "properties": {
+                    "repo": {"type": "string", "description": "owner/repo"},
+                    "query": {"type": "string", "description": "chuỗi hoặc regex cần tìm"},
+                    "ref": {"type": "string", "description": "nhánh, tuỳ chọn"},
+                },
+                "required": ["repo", "query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "gdrive_read",
+            "description": (
+                "Đọc Google Drive bằng link người dùng dán (file, Docs, Sheets, Slides) — "
+                "tự tải/ xuất ra text. Truyền nguyên link, không cần biết file_id."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "link": {"type": "string", "description": "link Google Drive / Docs / Sheets"},
+                    "file_id": {"type": "string", "description": "hoặc id file nếu đã có"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "gdrive_list",
+            "description": "Liệt kê file trong một thư mục Google Drive (link thư mục hoặc id).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "link": {"type": "string", "description": "link thư mục Drive"},
+                    "folder_id": {"type": "string"},
+                },
+                "required": [],
             },
         },
     },
@@ -163,6 +218,36 @@ TOOL_SPECS = [
                 "type": "object",
                 "properties": {"cmd": {"type": "string"}},
                 "required": ["cmd"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "see_image",
+            "description": "Xem một ảnh trong thư mục làm việc (ảnh người dùng vừa gửi, hoặc ảnh trong file nén). Dùng khi cần mô tả ảnh, đọc chữ trong ảnh, nhận xét bố cục.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Đường dẫn tương đối trong thư mục làm việc, ví dụ inbox/123_anh.jpg"},
+                    "question": {"type": "string", "description": "Câu hỏi cần trả lời về ảnh; để trống nếu chỉ cần mô tả"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_document",
+            "description": "Đọc nội dung một file người dùng đã gửi: file nén (zip/rar/7z/tar), tài liệu (docx/xlsx/pptx/pdf) hoặc text (txt/md/csv/json...). Trả về danh sách file bên trong và phần text đọc được.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Đường dẫn tương đối trong thư mục làm việc, ví dụ inbox/123_tailieu.zip"},
+                    "max_chars": {"type": "integer", "description": "Giới hạn ký tự trả về (mặc định 12000)"},
+                },
+                "required": ["path"],
             },
         },
     },
@@ -296,45 +381,51 @@ async def extract_archive(path: str, include: str = "*") -> dict:
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
 
-async def github_read(repo: str, path: str, ref: str = "main") -> dict:
-    try:
-        headers = {"Accept": "application/vnd.github.raw+json"}
-        if GH_TOKEN:
-            headers["Authorization"] = f"Bearer {GH_TOKEN}"
-        url = f"https://api.github.com/repos/{repo}/contents/{path}?ref={ref}"
-        async with httpx.AsyncClient(timeout=30) as c:
-            r = await c.get(url, headers=headers)
-            r.raise_for_status()
-            return {"ok": True, "repo": repo, "path": path, "content": _clip(r.text)}
-    except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+async def github_read(repo: str, path: str, ref: str = "") -> dict:
+    from app import github
+
+    r = await github.read_file(repo, path, ref)
+    if r.get("ok") and r.get("kind") == "text":
+        r["content"] = _clip(r.pop("text") or "")
+    return r
 
 
-async def gdrive_read(file_id: str) -> dict:
-    if not GD_CRED:
-        return {"ok": False, "error": "Chưa cấu hình GDRIVE_SA_JSON"}
+async def github_repo(repo: str, path: str = "", ref: str = "") -> dict:
+    from app import github
 
-    def _run() -> dict:
-        from google.oauth2 import service_account  # type: ignore
-        from googleapiclient.discovery import build  # type: ignore
+    r = await github.digest(repo, path=path, ref=ref)
+    if r.get("ok"):
+        r["text"] = _clip(r.get("text") or "")
+        r["entries"] = (r.get("entries") or [])[:120]
+    return r
 
-        creds = service_account.Credentials.from_service_account_file(
-            GD_CRED, scopes=["https://www.googleapis.com/auth/drive.readonly"]
-        )
-        svc = build("drive", "v3", credentials=creds, cache_discovery=False)
-        meta = svc.files().get(fileId=file_id, fields="name,mimeType").execute()
-        mime = meta["mimeType"]
-        if mime.startswith("application/vnd.google-apps"):
-            data = svc.files().export(fileId=file_id, mimeType="text/plain").execute()
-            text = data.decode("utf-8", "ignore") if isinstance(data, bytes) else str(data)
-        else:
-            text = svc.files().get_media(fileId=file_id).execute().decode("utf-8", "ignore")
-        return {"ok": True, "name": meta["name"], "content": _clip(text)}
 
-    try:
-        return await asyncio.to_thread(_run)
-    except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+async def github_grep(repo: str, query: str, ref: str = "") -> dict:
+    from app import github
+
+    return await github.grep(repo, query, ref)
+
+
+async def gdrive_read(link: str = "", file_id: str = "") -> dict:
+    from app import gdrive
+
+    target = (link or file_id or "").strip()
+    if not target:
+        return {"ok": False, "error": "Thiếu link Google Drive."}
+    r = await gdrive.read(target)
+    if r.get("ok") and r.get("text"):
+        r["text"] = _clip(r["text"])
+    return r
+
+
+async def gdrive_list(link: str = "", folder_id: str = "") -> dict:
+    from app import gdrive
+
+    target = (link or folder_id or "").strip()
+    parsed = gdrive.parse_link(target)
+    if parsed["kind"] != "folder" or not parsed["id"]:
+        return {"ok": False, "error": "Đây không phải link thư mục Google Drive."}
+    return await gdrive.list_folder(parsed["id"])
 
 
 def _memory():
@@ -383,16 +474,72 @@ async def run_shell(cmd: str) -> dict:
     return await asyncio.to_thread(_run)
 
 
+async def see_image(path: str, question: str = "") -> dict:
+    """Nhìn ảnh bằng model thị giác (app/vision.py)."""
+    try:
+        p = _safe_path(path)
+        from app import fileintel, vision  # import muộn: không cần mạng/model khi chỉ chạy tool khác
+
+        if fileintel.kind_of(p) != "image":
+            return {"ok": False, "error": "File này không phải ảnh — dùng tool read_document"}
+
+        r = await vision.see(p, question=question)
+        if not r.get("ok"):
+            return {"ok": False, "error": r.get("error") or "không xem được ảnh"}
+        return {"ok": True, "path": path, "text": _clip(r["text"])}
+    except PermissionError as e:
+        return {"ok": False, "error": str(e)}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+
+async def read_document(path: str, max_chars: int = 0) -> dict:
+    """Đọc text trong file nén / tài liệu / text người dùng gửi."""
+    try:
+        p = _safe_path(path)
+        from app import fileintel
+
+        limit = int(max_chars or MAX_CHARS)
+        if fileintel.kind_of(p) == "image":
+            return {"ok": False, "error": "Đây là ảnh — dùng tool see_image"}
+        if fileintel.kind_of(p) == "archive":
+            r = fileintel.digest_archive(p, max_chars=limit)
+        else:
+            r = fileintel.read_text_file(p, max_chars=limit)
+        if not r.get("ok"):
+            return {"ok": False, "error": r.get("error") or "không đọc được file"}
+        return {
+            "ok": True,
+            "path": path,
+            "name": r.get("name"),
+            "kind": r.get("kind"),
+            "count": r.get("count"),
+            "entries": (r.get("entries") or [])[:200],
+            "chars": r.get("chars"),
+            "truncated": r.get("truncated"),
+            "text": _clip(r.get("text") or "", limit),
+        }
+    except PermissionError as e:
+        return {"ok": False, "error": str(e)}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+
 MAPPING = {
     "fetch_url": fetch_url,
     "video_info": video_info,
     "list_archive": list_archive,
     "extract_archive": extract_archive,
     "github_read": github_read,
+    "github_repo": github_repo,
+    "github_grep": github_grep,
     "gdrive_read": gdrive_read,
+    "gdrive_list": gdrive_list,
     "note_save": note_save,
     "note_search": note_search,
     "run_shell": run_shell,
+    "see_image": see_image,
+    "read_document": read_document,
 }
 
 

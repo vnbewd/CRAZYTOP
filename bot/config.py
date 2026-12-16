@@ -54,5 +54,14 @@ GROUP_SPAM_LIMIT = _int("GROUP_SPAM_LIMIT", 6)         # 6 tin
 GROUP_SPAM_WINDOW = _int("GROUP_SPAM_WINDOW", 10)      # trong 10 giây
 STATE_TIMEOUT = _int("STATE_TIMEOUT", 600)             # 10 phút thì bỏ trạng thái chờ
 
+# ---------- File & ảnh người dùng gửi ----------
+# Thư mục nhận file: PHẢI nằm trong CRAZYTOP_WORKDIR để tool layer đọc lại được
+# (mặc định /opt/crazytop/data/inbox). Đổi 1 trong 2 là phải đổi cả 2.
+WORKDIR = Path(_env("CRAZYTOP_WORKDIR", str(ROOT / "data")))
+UPLOAD_DIR = Path(_env("UPLOAD_DIR", str(WORKDIR / "inbox")))
+FILE_MAX_MB = _int("FILE_MAX_MB", 20)          # Telegram cho tối đa 20MB/lần tải
+UPLOAD_TTL_SECONDS = _int("UPLOAD_TTL_SECONDS", 3600)   # nhớ file trong 1h để hỏi tiếp
+FILE_TIMEOUT = _int("FILE_TIMEOUT", 600)       # đọc file nén to có thể lâu
+
 # ---------- DB ----------
 DB_PATH = Path(_env("BOT_DB", str(ROOT / "data" / "bot.sqlite3")))

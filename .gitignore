@@ -14,3 +14,6 @@ logs/
 
 .git-credentials
 .gitconfig
+.cache/
+.pytest_cache/
+*.log
