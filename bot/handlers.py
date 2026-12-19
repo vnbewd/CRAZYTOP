@@ -21,6 +21,7 @@ from __future__ import annotations
 import io
 import logging
 import os
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -216,6 +217,19 @@ def _ocr_image_bytes(raw_bytes: bytes, caption: str = "", ui_lang: str = "vi") -
 
 def _extract_document_text(fname: str, raw_bytes: bytes) -> str:
     ext = Path(fname).suffix.lower()
+    if ext == ".pdf":
+        try:
+            from app.pdf_ripper import rip_pdf_to_txt
+
+            with tempfile.TemporaryDirectory() as td:
+                out_txt = Path(td) / (Path(fname).stem + ".txt")
+                rip_pdf_to_txt(raw_bytes, out_txt)
+                txt = out_txt.read_text(encoding="utf-8", errors="replace").strip()
+                if len(txt) > 12000:
+                    txt = txt[:12000] + "\n...[đã cắt bớt vì quá dài]..."
+                return txt or f"File PDF: {fname} (không trích được chữ)."
+        except Exception as e:  # noqa: BLE001
+            return f"File PDF: {fname} (lỗi rip PDF: {e})"
     if ext == ".zip":
         try:
             with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
