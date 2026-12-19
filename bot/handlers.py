@@ -15,6 +15,7 @@ Tối ưu thêm:
     → ghép thành 1 prompt duy nhất, không bị kẹt "Chậm chút đã, Ta còn đang trả lời câu trước".
   - OCR đa ngôn ngữ có chọn lọc + tiền xử lý ảnh (resize/grayscale) + tự nhận diện tesseract.exe trên Windows.
   - Tạo ảnh qua lệnh /draw hoặc /image (dùng Pollinations.ai).
+  - Xuất file .txt qua lệnh /export_txt và xuất script nap.py qua lệnh /export_nap.
 """
 from __future__ import annotations
 
@@ -65,6 +66,111 @@ _TEXT_EXTS = {
     ".md", ".txt", ".py", ".js", ".ts", ".json", ".yaml", ".yml",
     ".toml", ".ini", ".cfg", ".env", ".csv", ".log", ".sh", ".bat", ".ps1",
 }
+
+NAP_SCRIPT_PY = '''#!/usr/bin/env python3
+"""Nap file .txt vao bo nho CRAZYTOP qua endpoint /memory/add."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+
+def split_chunks(text: str, max_chars: int = 1200) -> list[str]:
+    blocks = [b.strip() for b in text.replace("\\r\\n", "\\n").split("\\n\\n") if b.strip()]
+    chunks: list[str] = []
+    buf = ""
+    for b in blocks:
+        if len(b) > max_chars:
+            if buf:
+                chunks.append(buf)
+                buf = ""
+            for i in range(0, len(b), max_chars):
+                chunks.append(b[i : i + max_chars])
+            continue
+        candidate = f"{buf}\\n\\n{b}" if buf else b
+        if len(candidate) <= max_chars:
+            buf = candidate
+        else:
+            chunks.append(buf)
+            buf = b
+    if buf:
+        chunks.append(buf)
+    return chunks
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Nap file .txt cho CRAZYTOP")
+    parser.add_argument("file", help="Duong dan file .txt (vi du: 1.txt)")
+    parser.add_argument(
+        "--api-url",
+        default=os.getenv("CRAZYTOP_API_URL", "http://127.0.0.1:8100"),
+        help="Dia chi API FastAPI (mac dinh: http://127.0.0.1:8100)",
+    )
+    parser.add_argument(
+        "--token",
+        default=os.getenv("CRAZYTOP_TOKEN", ""),
+        help="CRAZYTOP_TOKEN (KHONG phai token bot Telegram)",
+    )
+    parser.add_argument("--user-id", type=int, default=1, help="User ID (mac dinh: 1)")
+    parser.add_argument("--kind", default="note", help="Loai ban ghi (mac dinh: note)")
+    parser.add_argument("--max-chars", type=int, default=1200, help="Do dai toi da moi manh")
+    args = parser.parse_args()
+
+    src = Path(args.file)
+    if not src.exists():
+        print(f"[LOI] Khong tim thay file: {src}", file=sys.stderr)
+        return 1
+
+    raw = src.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw:
+        print("[LOI] File rong.", file=sys.stderr)
+        return 1
+
+    chunks = split_chunks(raw, max_chars=max_chars)
+    base_url = args.api_url.rstrip("/")
+    endpoint = f"{base_url}/memory/add"
+    headers = {"Content-Type": "application/json"}
+    if args.token:
+        headers["Authorization"] = f"Bearer {args.token}"
+
+    ok_count = 0
+    for idx, part in enumerate(chunks, start=1):
+        payload = {
+            "user_id": args.user_id,
+            "kind": args.kind,
+            "text": part,
+            "source": src.name,
+        }
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                body = resp.read().decode("utf-8", errors="replace")
+                print(f"[OK] #{idx}/{len(chunks)} -> {body}")
+                ok_count += 1
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace")
+            print(f"[LOI /memory/add {e.code}] #{idx}/{len(chunks)} -> {err_body}", file=sys.stderr)
+        except Exception as e:  # noqa: BLE001
+            print(f"[LOI] #{idx}/{len(chunks)} -> {e}", file=sys.stderr)
+
+    print(f"Hoan tat: {ok_count}/{len(chunks)} manh thanh cong.")
+    return 0 if ok_count == len(chunks) else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
 
 
 # ---------------------------------------------------------------- helpers
@@ -142,6 +248,41 @@ def send_long(bot: TeleBot, chat_id: int, text: str, reply_markup=None, lang: st
             bot.send_message(chat_id, chunk, reply_markup=markup, parse_mode="Markdown")
         except Exception:  # noqa: BLE001 — Markdown vỡ (số liệu có _ * ) → gửi plain
             bot.send_message(chat_id, chunk, reply_markup=markup)
+
+
+def _send_txt_file(
+    bot: TeleBot,
+    chat_id: int,
+    filename: str,
+    content: str,
+    caption: str = "",
+    reply_to_id: int | None = None,
+) -> None:
+    """Ghi nội dung ra file .txt UTF-8 rồi gửi qua Telegram."""
+    safe_name = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in (filename or "export.txt"))
+    if not safe_name.lower().endswith(".txt"):
+        safe_name += ".txt"
+
+    export_dir = Path("data/exports")
+    export_dir.mkdir(parents=True, exist_ok=True)
+    out_path = export_dir / f"{int(time.time())}_{safe_name}"
+
+    try:
+        out_path.write_text(content or "", encoding="utf-8")
+        with out_path.open("rb") as fp:
+            bot.send_document(
+                chat_id,
+                fp,
+                visible_file_name=safe_name,
+                caption=caption[:1024] if caption else None,
+                reply_to_message_id=reply_to_id,
+            )
+    finally:
+        try:
+            if out_path.exists():
+                out_path.unlink()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def safe_edit(bot: TeleBot, call: CallbackQuery, text: str, markup=None) -> None:
@@ -519,6 +660,76 @@ def register(bot: TeleBot) -> None:
         repo.clear_state(uid)
         grp = m.chat.type in ("group", "supergroup")
         bot.send_message(m.chat.id, t(ctx_lang(m.chat.id, uid, grp), "toast.cancelled"))
+
+    @bot.message_handler(commands=["export_txt"])
+    def cmd_export_txt(m: Message) -> None:
+        uid = m.from_user.id
+        repo.ensure_user(uid, m.from_user.username or "", m.from_user.first_name or "")
+        grp = m.chat.type in ("group", "supergroup")
+        lang = ctx_lang(m.chat.id, uid, grp)
+
+        parts = (m.text or "").split(maxsplit=1)
+        payload = parts[1].strip() if len(parts) > 1 else ""
+
+        if not payload and m.reply_to_message:
+            payload = (m.reply_to_message.text or m.reply_to_message.caption or "").strip()
+
+        if not payload:
+            hist = repo.history(uid, limit=6) if not grp else []
+            for item in reversed(hist):
+                if item.get("role") == "assistant" and (item.get("content") or "").strip():
+                    payload = item["content"].strip()
+                    break
+
+        if not payload:
+            bot.reply_to(
+                m,
+                "Dùng: `/export_txt <nội dung>` hoặc reply vào tin nhắn cần xuất `.txt`.",
+                parse_mode="Markdown",
+            )
+            return
+
+        try:
+            _send_txt_file(
+                bot=bot,
+                chat_id=m.chat.id,
+                filename=f"crazytop_user_{uid}.txt",
+                content=payload + "\n",
+                caption="📄 File .txt đã xuất",
+                reply_to_id=m.message_id,
+            )
+        except Exception as e:  # noqa: BLE001
+            log.exception("export_txt loi: %s", e)
+            bot.reply_to(m, t(lang, "err.generic"))
+
+    @bot.message_handler(commands=["export_nap"])
+    def cmd_export_nap(m: Message) -> None:
+        uid = m.from_user.id
+        repo.ensure_user(uid, m.from_user.username or "", m.from_user.first_name or "")
+        grp = m.chat.type in ("group", "supergroup")
+        lang = ctx_lang(m.chat.id, uid, grp)
+
+        guide = (
+            "# Huong dan luu va chay nap.py tren Windows (D:\\CRAZYTOP)\n"
+            "# 1. Luu phan code Python ben duoi thanh D:\\CRAZYTOP\\nap.py\n"
+            "# 2. Dung CRAZYTOP_TOKEN tu /opt/crazytop/.env (KHONG dung token bot Telegram)\n"
+            "# 3. Chay tren CMD/PowerShell:\n"
+            "#    Noi bo VPS: python nap.py 1.txt --api-url http://127.0.0.1:8100 --user-id 1\n"
+            "#    Tu PC qua tunnel: python nap.py 1.txt --api-url http://127.0.0.1:18100 --token <CRAZYTOP_TOKEN> --user-id 1\n\n"
+            + NAP_SCRIPT_PY
+        )
+        try:
+            _send_txt_file(
+                bot=bot,
+                chat_id=m.chat.id,
+                filename="nap_py_script.txt",
+                content=guide,
+                caption="📄 Script nap.py (nhớ dùng CRAZYTOP_TOKEN, không dùng token bot)",
+                reply_to_id=m.message_id,
+            )
+        except Exception as e:  # noqa: BLE001
+            log.exception("export_nap loi: %s", e)
+            bot.reply_to(m, t(lang, "err.generic"))
 
     @bot.message_handler(commands=["draw", "image"])
     def cmd_draw(m: Message) -> None:
