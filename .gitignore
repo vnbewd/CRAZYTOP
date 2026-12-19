@@ -15,6 +15,11 @@ logs/
 .git-credentials
 .gitconfig
 
+data/exports/
+*.db-shm
+*.db-wal
+tests/_*/
+
 # --- autotrain: dữ liệu sinh ra lúc chạy, không commit ---
 training/state/
 training/dataset/
