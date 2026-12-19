@@ -77,6 +77,9 @@ def main() -> None:
                 BotCommand("help", "Ta làm được gì"),
                 BotCommand("lang", "Đổi ngôn ngữ"),
                 BotCommand("cancel", "Huỷ thao tác đang chờ"),
+                BotCommand("teach", "Dạy bot thông tin một người"),
+                BotCommand("who", "Tra hồ sơ đã dạy"),
+                BotCommand("policy", "Chính sách dữ liệu (chủ bot)"),
             ]
         )
     except ApiTelegramException as e:

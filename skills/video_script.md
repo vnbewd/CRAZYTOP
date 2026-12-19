@@ -1,7 +1,7 @@
 ---
 name: video_script
 title: Kịch bản video ngắn (bóng đá / drama / tin nóng)
-triggers: kịch bản, script, hook, mở bài, beat, cta, video ngắn, tiktok, reels, shorts, dẫn chuyện
+triggers: kịch bản, script, mở bài, beat, cta, video ngắn, reels, shorts, dẫn chuyện
 tools: video_info, fetch_url
 priority: 10
 version: 1

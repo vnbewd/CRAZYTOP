@@ -9,20 +9,30 @@
   5 /start /help       → cmd_start / cmd_help
   6 câu trả lời AI     → gửi lang xuống server, server khoá trong system prompt
   7 menu trong nhóm    → ctx_lang() lấy groups.lang, không lấy users.lang
+
+Tối ưu thêm:
+  - Gom batch media_group_id (1.5s) khi gửi nhiều ảnh hoặc nhiều file cùng lúc
+    → ghép thành 1 prompt duy nhất, không bị kẹt "Chậm chút đã, Ta còn đang trả lời câu trước".
+  - OCR đa ngôn ngữ có chọn lọc + tiền xử lý ảnh (resize/grayscale) + tự nhận diện tesseract.exe trên Windows.
+  - Tạo ảnh qua lệnh /draw hoặc /image (dùng Pollinations.ai).
 """
 from __future__ import annotations
 
+import io
 import logging
 import os
-import re
+import threading
 import time
+import urllib.parse
+import urllib.request
+import zipfile
 from collections import defaultdict, deque
 from pathlib import Path
 
 from telebot import TeleBot
 from telebot.types import CallbackQuery, Message
 
-from . import ai, config, keyboards as kbd, repo
+from . import ai, config, keyboards as kbd, live, repo, teach
 from .i18n import detect, lang_name, t
 
 log = logging.getLogger(__name__)
@@ -31,12 +41,7 @@ ME = None                 # set trong register()
 
 
 def me_username() -> str:
-    """Username bot de dung link moi. KHONG duoc crash neu get_me() loi.
-
-    Bay that: get_me() timeout / token chua cau hinh -> ME = None
-    -> screen_invite nem AttributeError -> man "Moi ban be" chet, mat luon
-    vong tang truong (man quan trong nhat cua bot). Luon co lop du phong.
-    """
+    """Username bot de dung link moi. KHONG duoc crash neu get_me() loi."""
     if ME is not None and getattr(ME, "username", None):
         return ME.username
     return config.BOT_USERNAME or "CrazyTopBot"
@@ -44,12 +49,21 @@ def me_username() -> str:
 
 def invite_link(uid: int) -> str:
     return "https://t.me/" + me_username() + "?start=ref_" + str(uid)
+
+
 _last_call: dict[int, float] = {}
 _admin_cache: dict[tuple[int, int], tuple[float, bool]] = {}
 _spam: dict[tuple[int, int], deque] = defaultdict(deque)
-# file người dùng vừa gửi: uid -> (thời điểm, {path, name, kind}) để hỏi tiếp không cần gửi lại
-_last_upload: dict[int, tuple[float, dict]] = {}
-IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".heif", ".tiff"}
+
+# Bộ đệm gom album / chùm file (media_group_id)
+_mg_lock = threading.Lock()
+_mg_buffers: dict[str, dict] = {}
+_MG_WAIT_SECONDS = 1.5
+_MG_MAX_ITEMS = 8
+_TEXT_EXTS = {
+    ".md", ".txt", ".py", ".js", ".ts", ".json", ".yaml", ".yml",
+    ".toml", ".ini", ".cfg", ".env", ".csv", ".log", ".sh", ".bat", ".ps1",
+}
 
 
 # ---------------------------------------------------------------- helpers
@@ -71,10 +85,6 @@ def ctx_lang(chat_id: int, uid: int, is_group: bool) -> str:
 def is_group(message_or_call) -> bool:
     chat = message_or_call.chat if hasattr(message_or_call, "chat") else message_or_call.message.chat
     return chat.type in ("group", "supergroup")
-
-
-def is_bot_admin(uid: int) -> bool:
-    return bool(config.ADMIN_CHAT_ID) and uid == config.ADMIN_CHAT_ID
 
 
 def tg_admin(bot: TeleBot, chat_id: int, uid: int) -> bool:
@@ -143,11 +153,96 @@ def safe_edit(bot: TeleBot, call: CallbackQuery, text: str, markup=None) -> None
         msg = str(e).lower()
         if "not modified" in msg:
             return
-        # Markdown vỡ hoặc tin không sửa được → gửi tin mới
         try:
             bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=markup)
         except Exception:  # noqa: BLE001
             bot.send_message(call.message.chat.id, text, reply_markup=markup)
+
+
+def _pick_ocr_langs(caption: str, ui_lang: str, available: set[str]) -> str:
+    """Chọn tổ hợp ngôn ngữ Tesseract tối ưu, không nhồi tất cả gây chậm & sai."""
+    wanted = ["eng"]
+    low = (caption or "").lower()
+
+    if ui_lang == "vi" or any(k in low for k in ("tiếng việt", "vietnamese", "ảnh", "đọc")):
+        wanted.append("vie")
+    if ui_lang == "zh" or any(k in low for k in ("trung", "chinese", "中文", "汉语", "漢字")):
+        wanted.append("chi_sim")
+    if any(k in low for k in ("nhật", "japanese", "日本語")):
+        wanted.append("jpn")
+    if any(k in low for k in ("hàn", "korean", "한국어")):
+        wanted.append("kor")
+
+    chosen = [code for code in dict.fromkeys(wanted) if not available or code in available]
+    if not chosen:
+        chosen = ["eng"]
+    return "+".join(chosen)
+
+
+def _ocr_image_bytes(raw_bytes: bytes, caption: str = "", ui_lang: str = "vi") -> tuple[str, str]:
+    """Đọc chữ từ bytes ảnh. Trả về (text, err_reason)."""
+    if not raw_bytes:
+        return "", "empty_bytes"
+    try:
+        import pytesseract
+        from PIL import Image, ImageOps
+    except Exception:  # noqa: BLE001
+        return "", "missing_python_ocr"
+
+    win_tess = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+    if os.name == "nt" and Path(win_tess).exists():
+        pytesseract.pytesseract.tesseract_cmd = win_tess
+
+    try:
+        available = set(pytesseract.get_languages(config=""))
+    except Exception:  # noqa: BLE001
+        available = set()
+
+    tess_lang = _pick_ocr_langs(caption, ui_lang, available)
+
+    try:
+        img = Image.open(io.BytesIO(raw_bytes))
+        img = ImageOps.exif_transpose(img).convert("L")
+        max_side = 2000
+        w, h = img.size
+        if max(w, h) > max_side:
+            scale = max_side / float(max(w, h))
+            img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))))
+        text = (pytesseract.image_to_string(img, lang=tess_lang, config="--psm 6") or "").strip()
+        return text, ""
+    except Exception as e:  # noqa: BLE001
+        return "", str(e)
+
+
+def _extract_document_text(fname: str, raw_bytes: bytes) -> str:
+    ext = Path(fname).suffix.lower()
+    if ext == ".zip":
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                names = zf.namelist()
+                parts = [
+                    f"File ZIP: {fname} ({len(names)} mục)",
+                    "Danh sách: " + ", ".join(names[:50]),
+                ]
+                for n in names:
+                    if n.endswith("/"):
+                        continue
+                    n_ext = Path(n).suffix.lower()
+                    if n_ext in _TEXT_EXTS or "readme" in n.lower():
+                        data = zf.read(n)
+                        if len(data) <= 20000:
+                            txt = data.decode("utf-8", errors="replace").strip()
+                            if txt:
+                                parts.append(f"\n--- {n} ---\n{txt[:4000]}")
+                return "\n".join(parts)
+        except Exception as e:  # noqa: BLE001
+            return f"File ZIP: {fname} (lỗi đọc zip: {e})"
+    if ext in _TEXT_EXTS:
+        txt = raw_bytes.decode("utf-8", errors="replace").strip()
+        if len(txt) > 12000:
+            txt = txt[:12000] + "\n...[đã cắt bớt vì quá dài]..."
+        return txt
+    return f"Tệp đính kèm: {fname} ({len(raw_bytes)} bytes, định dạng {ext or 'không rõ'})."
 
 
 # ---------------------------------------------------------------- screens
@@ -246,11 +341,90 @@ def register(bot: TeleBot) -> None:
     global ME
     try:
         ME = bot.get_me()
-    except Exception as e:  # noqa: BLE001 — mat mang luc khoi dong KHONG duoc lam chet bot
+    except Exception as e:  # noqa: BLE001
         log.warning("get_me() loi, dung username du phong: %s", e)
         ME = None
     if ME is not None and not config.BOT_USERNAME:
         config.BOT_USERNAME = ME.username
+
+    teach.register(bot)
+
+    def _process_file_batch(messages: list[Message], lang: str, grp: bool) -> None:
+        if not messages:
+            return
+        head = messages[0]
+        uid = head.from_user.id
+        caption = next(((m.caption or "").strip() for m in messages if (m.caption or "").strip()), "")
+
+        sections: list[str] = []
+        ocr_failed = 0
+        for idx, msg in enumerate(messages[:_MG_MAX_ITEMS], start=1):
+            if msg.content_type == "photo" and msg.photo:
+                photo = msg.photo[-1]
+                try:
+                    info = bot.get_file(photo.file_id)
+                    tg_path = info.file_path or ""
+                    raw_bytes = bot.download_file(tg_path) if tg_path else b""
+                    repo.add_file(uid, f"photo_{photo.file_unique_id}.jpg", tg_path)
+                except Exception as e:  # noqa: BLE001
+                    sections.append(f"=== ẢNH {idx} (lỗi tải: {e}) ===")
+                    ocr_failed += 1
+                    continue
+
+                ocr_text, err_reason = _ocr_image_bytes(raw_bytes, caption=caption, ui_lang=lang)
+                if ocr_text:
+                    sections.append(f"=== ẢNH {idx} (OCR {photo.width}x{photo.height}) ===\n{ocr_text[:6000]}")
+                else:
+                    ocr_failed += 1
+                    sections.append(
+                        f"=== ẢNH {idx} ({photo.width}x{photo.height}) ===\n"
+                        f"(Không đọc được chữ từ ảnh — {err_reason or 'chưa bật OCR/vision'})"
+                    )
+            elif msg.document:
+                doc = msg.document
+                fname = doc.file_name or f"file_{idx}"
+                try:
+                    info = bot.get_file(doc.file_id)
+                    tg_path = info.file_path or ""
+                    raw_bytes = bot.download_file(tg_path) if tg_path else b""
+                    repo.add_file(uid, fname, tg_path)
+                except Exception as e:  # noqa: BLE001
+                    sections.append(f"=== TỆP {idx}: {fname} (lỗi tải: {e}) ===")
+                    continue
+                extracted = _extract_document_text(fname, raw_bytes)
+                if extracted:
+                    sections.append(f"=== TỆP {idx}: {fname} ===\n{extracted}")
+            else:
+                sections.append(f"=== MỤC {idx} ({msg.content_type}) ===")
+
+        if not sections:
+            bot.reply_to(head, t(lang, "err.empty") + "\n\n" + t(lang, "menu.hint"))
+            return
+
+        joined = "\n\n".join(sections)
+        if len(joined) > 16000:
+            joined = joined[:16000] + "\n...[đã cắt bớt vì quá dài]..."
+
+        if ocr_failed == len(messages) and not caption and all(m.content_type == "photo" for m in messages):
+            bot.reply_to(
+                head,
+                "Bot nhận được ảnh nhưng chưa bật OCR/vision để đọc chữ trong ảnh. "
+                "Bạn cài Tesseract OCR (có `vie`) hoặc gửi kèm câu hỏi / file .md/.txt nhé.",
+            )
+            return
+
+        head.text = (
+            f"{caption or 'Hãy phân tích và hướng dẫn dễ hiểu dựa trên các tệp/ảnh này.'}\n\n"
+            f"{joined}"
+        )
+        _answer_with_ai(bot, head, lang, grp)
+
+    def _flush_media_group(mg_key: str) -> None:
+        with _mg_lock:
+            entry = _mg_buffers.pop(mg_key, None)
+        if not entry:
+            return
+        _process_file_batch(entry["messages"], entry["lang"], entry["grp"])
 
     # ------------------------------------------------------------ commands
     @bot.message_handler(commands=["start"])
@@ -258,7 +432,6 @@ def register(bot: TeleBot) -> None:
         uid = m.from_user.id
         repo.ensure_user(uid, m.from_user.username or "", m.from_user.first_name or "")
 
-        # deep link: /start ref_<inviter_id>
         parts = (m.text or "").split(maxsplit=1)
         if len(parts) == 2 and parts[1].startswith("ref_"):
             try:
@@ -277,7 +450,7 @@ def register(bot: TeleBot) -> None:
                     pass
 
         lang = repo.get_user_lang(uid)
-        if lang is None:                       # lần đầu: đoán theo Telegram, KHÔNG bắt chọn lại
+        if lang is None:
             lang = detect(m.from_user.language_code)
             repo.set_user_lang(uid, lang)
 
@@ -326,12 +499,57 @@ def register(bot: TeleBot) -> None:
             reply_markup=kbd.kb_lang_current(lang, grp), parse_mode="Markdown",
         )
 
-    @bot.message_handler(commands=["cancel"])
+    @bot.message_handler(commands=["cancel", "stop"])
     def cmd_cancel(m: Message) -> None:
         uid = m.from_user.id
         repo.clear_state(uid)
         grp = m.chat.type in ("group", "supergroup")
         bot.send_message(m.chat.id, t(ctx_lang(m.chat.id, uid, grp), "toast.cancelled"))
+
+    @bot.message_handler(commands=["draw", "image"])
+    def cmd_draw(m: Message) -> None:
+        uid = m.from_user.id
+        repo.ensure_user(uid, m.from_user.username or "", m.from_user.first_name or "")
+        grp = m.chat.type in ("group", "supergroup")
+        lang = ctx_lang(m.chat.id, uid, grp)
+
+        parts = (m.text or "").split(maxsplit=1)
+        prompt = parts[1].strip() if len(parts) > 1 else ""
+        if not prompt:
+            bot.reply_to(
+                m,
+                "Dùng: `/draw <mô tả ảnh>`\nVí dụ: `/draw một chú mèo lập trình viên cyberpunk`",
+                parse_mode="Markdown",
+            )
+            return
+
+        if not rate_ok(uid):
+            bot.reply_to(m, t(lang, "toast.too_fast"))
+            return
+
+        if not repo.spend(uid, config.COST_PER_MESSAGE):
+            bot.reply_to(m, t(lang, "toast.not_enough_points"))
+            try:
+                tup, mk = screen_topup(lang)
+                bot.send_message(m.chat.id, tup, reply_markup=mk, parse_mode="Markdown")
+            except Exception:  # noqa: BLE001
+                pass
+            return
+
+        wait_msg = bot.reply_to(m, "🎨 Đang tạo ảnh, chờ chút...")
+        try:
+            encoded = urllib.parse.quote(prompt)
+            url = f"https://image.pollinations.ai/prompt/{encoded}?width=1024&height=1024&nologo=true"
+            req = urllib.request.Request(url, headers={"User-Agent": "CRAZYTOP-Bot/1.0"})
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                img_bytes = resp.read()
+            bot.send_photo(m.chat.id, img_bytes, caption=f"✨ {prompt}", reply_to_message_id=m.message_id)
+            try:
+                bot.delete_message(m.chat.id, wait_msg.message_id)
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception as e:  # noqa: BLE001
+            bot.edit_message_text(f"Không tạo được ảnh: {e}", m.chat.id, wait_msg.message_id)
 
     # ------------------------------------------------------------ callbacks
     @bot.callback_query_handler(func=lambda c: True)
@@ -349,7 +567,6 @@ def register(bot: TeleBot) -> None:
             bot.answer_callback_query(call.id)
             return
 
-        # ----- đổi ngôn ngữ: 4 bước đúng thứ tự, dựng lại CẢ chữ VÀ nút
         if data.startswith("lang:set:"):
             new_lang = data.split(":")[2]
             if new_lang not in ("vi", "en", "zh"):
@@ -369,7 +586,6 @@ def register(bot: TeleBot) -> None:
             safe_edit(bot, call, text, markup)
             return
 
-        # ----- điều hướng màn hình
         if data == "m:main":
             text, markup = screen_main(lang, uid, grp, grp and tg_admin(bot, chat_id, uid))
             safe_edit(bot, call, text, markup)
@@ -429,7 +645,6 @@ def register(bot: TeleBot) -> None:
             safe_edit(bot, call, text, markup)
             return
 
-        # ----- hành động
         if data == "act:copy:invite":
             link = invite_link(uid)
             bot.answer_callback_query(call.id, link, show_alert=True)
@@ -517,7 +732,6 @@ def register(bot: TeleBot) -> None:
             safe_edit(bot, call, text, kbd.kb_antispam(lang, st["antispam"]))
             return
 
-        # ----- nhóm
         if data.startswith("g:"):
             if not grp or not tg_admin(bot, chat_id, uid):
                 bot.answer_callback_query(call.id, t(lang, "toast.only_admin"), show_alert=True)
@@ -590,17 +804,32 @@ def register(bot: TeleBot) -> None:
         uid = m.from_user.id
         repo.ensure_user(uid, m.from_user.username or "", m.from_user.first_name or "")
         grp = m.chat.type in ("group", "supergroup")
+        if grp:
+            repo.ensure_group(m.chat.id, m.chat.title or "")
+            if not _mentioned(m):
+                return
         lang = ctx_lang(m.chat.id, uid, grp)
-        if grp and not _mentioned(m):
+
+        mg_id = getattr(m, "media_group_id", None)
+        if mg_id:
+            mg_key = f"{m.chat.id}:{uid}:{mg_id}"
+            with _mg_lock:
+                entry = _mg_buffers.get(mg_key)
+                if entry is None:
+                    entry = {"messages": [], "lang": lang, "grp": grp, "timer": None}
+                    _mg_buffers[mg_key] = entry
+                if len(entry["messages"]) < _MG_MAX_ITEMS:
+                    entry["messages"].append(m)
+                old_timer = entry.get("timer")
+                if old_timer is not None:
+                    old_timer.cancel()
+                timer = threading.Timer(_MG_WAIT_SECONDS, _flush_media_group, args=(mg_key,))
+                timer.daemon = True
+                entry["timer"] = timer
+                timer.start()
             return
-        doc = m.document
-        if doc:
-            try:
-                info = bot.get_file(doc.file_id)
-                repo.add_file(uid, doc.file_name or "file", info.file_path or "")
-            except Exception:  # noqa: BLE001
-                pass
-        _handle_upload(bot, m, lang, grp)
+
+        _process_file_batch([m], lang, grp)
 
     # ------------------------------------------------------------ text
     @bot.message_handler(content_types=["text"])
@@ -614,7 +843,6 @@ def register(bot: TeleBot) -> None:
                 return
         lang = ctx_lang(m.chat.id, uid, grp)
 
-        # ----- đang chờ nhập?
         state, sdata = repo.get_state(uid)
         if state:
             if state == "await_feedback":
@@ -639,6 +867,23 @@ def register(bot: TeleBot) -> None:
                 repo.clear_state(uid)
                 return _answer_with_ai(bot, m, lang, grp, skill=sdata.get("skill"))
 
+            if state.startswith("teach:"):
+                raw_text = (m.text or "").strip()
+                if raw_text.startswith("/"):
+                    repo.clear_state(uid)
+                    bot.reply_to(m, t(lang, "toast.cancelled"))
+                    return
+                try:
+                    handled = bool(teach.handle_state(bot, m, lang, state, sdata))
+                except Exception as e:  # noqa: BLE001
+                    log.exception("teach.handle_state loi: %s", e)
+                    repo.clear_state(uid)
+                    bot.reply_to(m, f"Lỗi luồng /teach, đã huỷ trạng thái: {e}")
+                    return
+                if handled:
+                    return
+                return
+
             if state.startswith("await_group:"):
                 field = state.split(":", 1)[1]
                 repo.clear_state(uid)
@@ -656,7 +901,6 @@ def register(bot: TeleBot) -> None:
                 bot.reply_to(m, msg)
                 return
 
-        # ----- trong nhóm: chỉ trả lời khi được gọi
         if grp and not _mentioned(m):
             return
 
@@ -668,7 +912,7 @@ def register(bot: TeleBot) -> None:
 # ---------------------------------------------------------------- internals
 
 def _mentioned(m: Message) -> bool:
-    text = (m.text or m.caption or "")
+    text = (m.text or "")
     if ME and f"@{ME.username}".lower() in text.lower():
         return True
     r = m.reply_to_message
@@ -716,124 +960,15 @@ def _moderate(bot: TeleBot, m: Message) -> bool:
     return False
 
 
-def _safe_name(name: str) -> str:
-    """Tên file do người dùng đặt → bỏ mọi ký tự lạ, không cho thoát thư mục."""
-    base = os.path.basename(str(name or "file"))
-    base = re.sub(r"[^\w.\- ]+", "_", base, flags=re.UNICODE).strip(" ._")
-    return (base or "file")[:80]
-
-
-def _download(bot: TeleBot, file_id: str, dest: Path) -> bool:
-    """Tải file Telegram về máy. Trả False nếu rỗng/lỗi."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    info = bot.get_file(file_id)
-    raw = bot.download_file(info.file_path)
-    if not raw:
-        return False
-    dest.write_bytes(raw)
-    return dest.exists() and dest.stat().st_size > 0
-
-
-def _remember_upload(uid: int, path: str, name: str, kind: str) -> None:
-    _last_upload[uid] = (time.time(), {"path": path, "name": name, "kind": kind})
-
-
-def _upload_hint(uid: int) -> str:
-    """Nhắc model rằng file vừa gửi vẫn còn → hỏi tiếp được mà không phải gửi lại."""
-    hit = _last_upload.get(uid)
-    if not hit:
-        return ""
-    ts, info = hit
-    if time.time() - ts > config.UPLOAD_TTL_SECONDS:
-        _last_upload.pop(uid, None)
-        return ""
-    tool = "see_image" if info.get("kind") == "image" else "read_document"
-    return (
-        f"[Ngữ cảnh: người dùng vừa gửi '{info.get('name')}' (đường dẫn {info.get('path')}). "
-        f"Nếu cần xem lại nội dung, gọi tool {tool} với path='{info.get('path')}'.]"
-    )
-
-
-def _handle_upload(bot: TeleBot, m: Message, lang: str, grp: bool) -> None:
-    """Ảnh → model thị giác; file (nén/tài liệu/text) → đọc nội dung rồi trả lời.
-
-    Điểm trừ giống 1 lượt chat; nếu không đọc được thì hoàn lại điểm.
-    """
+def _answer_with_ai(bot: TeleBot, m: Message, lang: str, grp: bool, skill: str | None = None) -> None:
     uid = m.from_user.id
-    photo = m.photo[-1] if getattr(m, "photo", None) else None
-    doc = getattr(m, "document", None)
-    if not photo and not doc:
-        bot.reply_to(m, t(lang, "err.file_unsupported"))
+    text = (m.text or "").strip()
+    if not text:
         return
-
-    name = (doc.file_name if doc else "") or "photo.jpg"
-    if doc and (doc.file_size or 0) > config.FILE_MAX_MB * 1024 * 1024:
-        bot.reply_to(m, t(lang, "err.file_too_big", max=config.FILE_MAX_MB))
-        return
-
-    if not _charge(bot, m, lang, grp):
-        return
-
-    try:
-        bot.send_chat_action(m.chat.id, "typing")
-    except Exception:  # noqa: BLE001
-        pass
-
-    dest = config.UPLOAD_DIR / str(uid) / f"{int(time.time())}_{m.message_id}_{_safe_name(name)}"
-    try:
-        ok = _download(bot, photo.file_id if photo else doc.file_id, dest)
-    except Exception as e:  # noqa: BLE001 — mạng Telegram chập chờn
-        log.warning("Tải file lỗi: %s", e)
-        ok = False
-    if not ok:
-        repo.add_points(uid, config.COST_PER_MESSAGE)      # không đọc được → trả điểm
-        bot.reply_to(m, t(lang, "err.file_read"))
-        return
-
-    try:
-        rel = dest.relative_to(config.WORKDIR).as_posix()
-    except ValueError:
-        rel = str(dest)
-
-    caption = (m.caption or "").strip()
-    kind = "image" if photo or dest.suffix.lower() in IMAGE_EXT else "file"
-    try:
-        if kind == "image":
-            res = ai.vision(rel, caption, lang, uid, m.from_user.first_name or "")
-        else:
-            res = ai.read_file(rel, caption, lang, uid, m.from_user.first_name or "")
-    except Exception as e:  # noqa: BLE001
-        log.error("Xử lý file lỗi: %s", e)
-        res = {"ok": False, "error": "read_failed"}
-
-    if not res.get("ok"):
-        repo.add_points(uid, config.COST_PER_MESSAGE)
-        err = res.get("error") or ""
-        if err in ("model_unavailable", "ai_error"):
-            key = "err.ai_offline"
-        elif err == "vision_unavailable":
-            key = "err.vision_off"
-        elif err in ("unsupported", "file_not_found"):
-            key = "err.file_unsupported"
-        else:
-            key = "err.file_read"
-        bot.reply_to(m, t(lang, key))
-        return
-
-    answer = res.get("answer") or t(lang, "err.generic")
-    repo.add_message(uid, "user", f"[{'ảnh' if kind == 'image' else 'file'}: {name}] {caption}".strip())
-    repo.add_message(uid, "assistant", answer)
-    _remember_upload(uid, rel, name, kind)
-    send_long(bot, m.chat.id, answer, lang=lang)
-
-
-def _charge(bot: TeleBot, m: Message, lang: str, grp: bool) -> bool:
-    """Chống spam + trừ điểm + thưởng mời. Trả False nếu không được chạy tiếp."""
-    uid = m.from_user.id
 
     if not rate_ok(uid):
         bot.reply_to(m, t(lang, "toast.too_fast"))
-        return False
+        return
 
     if not repo.spend(uid, config.COST_PER_MESSAGE):
         bot.reply_to(m, t(lang, "toast.not_enough_points"))
@@ -842,7 +977,7 @@ def _charge(bot: TeleBot, m: Message, lang: str, grp: bool) -> bool:
             bot.send_message(m.chat.id, tup, reply_markup=mk, parse_mode="Markdown")
         except Exception:  # noqa: BLE001
             pass
-        return False
+        return
 
     repo.bump_msg_count(uid)
     inviter, just_valid = repo.try_validate_invite(uid, config.INVITE_VALID_MIN_MESSAGES)
@@ -862,64 +997,102 @@ def _charge(bot: TeleBot, m: Message, lang: str, grp: bool) -> bool:
                 bot.send_message(m.chat.id, f"+{config.INVITE_REWARD_POINTS} điểm từ link mời 🎉")
             except Exception:  # noqa: BLE001
                 pass
-    return True
-
-
-LINK_RE = re.compile(r"github\.com/[\w.\-]+/[\w.\-]+|(?:drive|docs)\.google\.com/", re.I)
-
-
-def _answer_with_ai(bot: TeleBot, m: Message, lang: str, grp: bool, skill: str | None = None) -> None:
-    uid = m.from_user.id
-    text = (m.text or "").strip()
-    if not text:
-        return
-
-    if not _charge(bot, m, lang, grp):
-        return
 
     try:
         bot.send_chat_action(m.chat.id, "typing")
     except Exception:  # noqa: BLE001
         pass
 
-    # dán link GitHub / Google Drive → đọc thật nội dung rồi trả lời (không để model tự bịa)
-    if LINK_RE.search(text):
-        lr = ai.link(text=text, lang=lang, user_id=uid, user_name=m.from_user.first_name or "")
-        if lr.get("ok") and lr.get("answer"):
-            repo.add_message(uid, "user", text)
-            repo.add_message(uid, "assistant", lr["answer"])
-            send_long(bot, m.chat.id, lr["answer"], lang=lang)
-            return
-        if lr.get("error") == "model_unavailable":
-            repo.add_points(uid, config.COST_PER_MESSAGE)      # không trả lời được → hoàn điểm
-            bot.reply_to(m, t(lang, "err.ai_offline"))
-            return
-        if lr.get("error") not in (None, "no_link"):
-            bot.reply_to(m, t(lang, "err.link_read"))
-            return
-        # no_link → rơi xuống chat thường
-
-    # câu hỏi tiếp về file vừa gửi: nhắc model biết file còn đó + tool để đọc lại
-    prompt = text
-    hint = _upload_hint(uid)
-    if hint:
-        prompt = f"{hint}\n\n{text}"
-
     hist = repo.history(uid, limit=12) if not grp else []
-    res = ai.chat(
-        user_id=uid,
-        text=prompt,
-        lang=lang,
-        user_name=m.from_user.first_name or "",
-        skill=skill,
-        history=hist,
-    )
+    answer = _stream_answer(bot, m, lang, text, hist, skill)
 
-    if not res.get("ok"):
-        bot.reply_to(m, t(lang, "err.ai_offline"))
+    if answer is None:
         return
 
-    answer = res.get("answer") or t(lang, "err.generic")
     repo.add_message(uid, "user", text)
     repo.add_message(uid, "assistant", answer)
-    send_long(bot, m.chat.id, answer, lang=lang)
+
+
+def _stream_answer(bot: TeleBot, m: Message, lang: str, text: str, hist, skill: str | None) -> str | None:
+    """Trả lời kiểu 'chảy': hiện chữ ngay khi model còn đang viết."""
+    painter = live.LiveAnswer(bot, m, lang) if config.STREAM_ENABLED else None
+    if painter is not None:
+        painter.start_priming()
+    streamed = False
+    failed = False
+    final = ""
+
+    if painter is not None:
+        flow = ai.chat_stream(
+            user_id=m.from_user.id,
+            text=text,
+            lang=lang,
+            user_name=m.from_user.first_name or "",
+            skill=skill,
+            history=hist,
+        )
+        try:
+            for ev in flow:
+                kind = ev.get("type")
+                if kind == "delta":
+                    streamed = True
+                    painter.push(ev.get("text") or "")
+                elif kind == "reset":
+                    painter.reset()
+                elif kind == "done":
+                    final = (ev.get("answer") or "").strip()
+                    streamed = True
+                    break
+                elif kind == "error":
+                    log.warning("stream dừng: %s", ev.get("error"))
+                    failed = True
+                    break
+        finally:
+            close = getattr(flow, "close", None)
+            if close:
+                try:
+                    close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    if painter is None or not (streamed or painter.started):
+        res = ai.chat(
+            user_id=m.from_user.id,
+            text=text,
+            lang=lang,
+            user_name=m.from_user.first_name or "",
+            skill=skill,
+            history=hist,
+        )
+        if not res.get("ok"):
+            _say_error(bot, m, lang, painter, "err.ai_offline")
+            return None
+        answer = (res.get("answer") or "").strip()
+        if not answer:
+            _say_error(bot, m, lang, painter, "err.generic")
+            return None
+        send_long(bot, m.chat.id, answer, lang=lang)
+        return answer
+
+    answer = (painter.finish() or final).strip()
+
+    if answer and not painter.text:
+        rest = painter.show(answer)
+        if rest:
+            send_long(bot, m.chat.id, rest, lang=lang)
+        return answer
+
+    if not answer:
+        _say_error(bot, m, lang, painter, "err.ai_offline" if failed else "err.generic")
+        return None
+
+    return answer
+
+
+def _say_error(bot: TeleBot, m: Message, lang: str, painter, key: str) -> None:
+    """Báo lỗi mà không để lại tin 'đang nghĩ' treo và không gửi trùng 2 tin."""
+    msg = t(lang, key)
+    if painter is not None and painter.started:
+        painter.show(msg)
+    else:
+        send_long(bot, m.chat.id, msg, lang=lang)

@@ -12,12 +12,21 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def _env(key: str, default: str = "") -> str:
-    return os.getenv(key, default)
+    # .env có dòng rỗng kiểu "BOT_DB=" thì coi như KHÔNG đặt, dùng mặc định.
+    # (nếu không, Path("") = "." và sqlite3 báo "unable to open database file")
+    return os.getenv(key) or default
 
 
 def _int(key: str, default: int) -> int:
     try:
         return int(os.getenv(key, str(default)))
+    except ValueError:
+        return default
+
+
+def _float(key: str, default: float) -> float:
+    try:
+        return float(os.getenv(key, str(default)))
     except ValueError:
         return default
 
@@ -48,20 +57,21 @@ TOPUP_PACKAGES = [
     {"id": "p3", "amount": _env("PKG3_AMOUNT", "200k"), "points": _int("PKG3_POINTS", 2000)},
 ]
 
+# ---------- Trả lời kiểu "chảy" (hiện chữ ngay, không bắt user đợi) ----------
+STREAM_ENABLED = _int("STREAM_ENABLED", 1)               # 0 = tắt, quay về trả 1 cục như cũ
+STREAM_FIRST_CHARS = _int("STREAM_FIRST_CHARS", 80)       # ~30% khối đầu: đủ 80 ký tự là gửi luôn
+STREAM_FIRST_WAIT = _float("STREAM_FIRST_WAIT", 2.0)      # quá 2s chưa đủ chữ → hiện luôn phần đang có
+STREAM_PRIME_DELAY = _float("STREAM_PRIME_DELAY", 2.5)    # model im quá 2.5s → hiện "đang nghĩ" (0 = tắt)
+STREAM_EDIT_INTERVAL = _float("STREAM_EDIT_INTERVAL", 1.2)  # giãn cách sửa tin (Telegram chặn sửa quá nhanh)
+STREAM_EDIT_MIN_DELTA = _int("STREAM_EDIT_MIN_DELTA", 40)   # thêm ≥40 ký tự mới sửa lại tin
+STREAM_CHUNK = _int("STREAM_CHUNK", 3600)                  # trần ký tự mỗi tin khi câu trả lời dài
+STREAM_MARKDOWN = _int("STREAM_MARKDOWN", 0)               # 0 = gửi chữ thường (markdown dở dang dễ vỡ)
+
 # ---------- Chống spam ----------
 RATE_LIMIT_SECONDS = _int("RATE_LIMIT_SECONDS", 6)     # 1 user / 6s (tránh nghẽn Ollama)
 GROUP_SPAM_LIMIT = _int("GROUP_SPAM_LIMIT", 6)         # 6 tin
 GROUP_SPAM_WINDOW = _int("GROUP_SPAM_WINDOW", 10)      # trong 10 giây
 STATE_TIMEOUT = _int("STATE_TIMEOUT", 600)             # 10 phút thì bỏ trạng thái chờ
-
-# ---------- File & ảnh người dùng gửi ----------
-# Thư mục nhận file: PHẢI nằm trong CRAZYTOP_WORKDIR để tool layer đọc lại được
-# (mặc định /opt/crazytop/data/inbox). Đổi 1 trong 2 là phải đổi cả 2.
-WORKDIR = Path(_env("CRAZYTOP_WORKDIR", str(ROOT / "data")))
-UPLOAD_DIR = Path(_env("UPLOAD_DIR", str(WORKDIR / "inbox")))
-FILE_MAX_MB = _int("FILE_MAX_MB", 20)          # Telegram cho tối đa 20MB/lần tải
-UPLOAD_TTL_SECONDS = _int("UPLOAD_TTL_SECONDS", 3600)   # nhớ file trong 1h để hỏi tiếp
-FILE_TIMEOUT = _int("FILE_TIMEOUT", 600)       # đọc file nén to có thể lâu
 
 # ---------- DB ----------
 DB_PATH = Path(_env("BOT_DB", str(ROOT / "data" / "bot.sqlite3")))

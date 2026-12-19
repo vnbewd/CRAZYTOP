@@ -13,11 +13,13 @@ import asyncio
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 # cho phép import "core.*" dù chạy bằng uvicorn từ thư mục project
@@ -25,10 +27,19 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from app.brain import brain  # noqa: E402
 from app.routing import pick_model  # noqa: E402
 from app.tools import TOOL_SPECS, call_tool  # noqa: E402
 from core import memory, skills  # noqa: E402
 from core.prompt import build_system_prompt  # noqa: E402
+
+# Telemetry: biến mỗi lượt gọi API thành mẫu huấn luyện (đã che dữ liệu).
+# Import lỗi không được làm chết server — chat vẫn phải chạy.
+try:
+    from app import telemetry  # noqa: E402
+except Exception as _te:  # noqa: BLE001
+    telemetry = None  # type: ignore[assignment]
+    print(f"[telemetry] tắt: {_te}")
 
 OLLAMA = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
 TOKEN = os.getenv("CRAZYTOP_TOKEN", "")
@@ -38,7 +49,7 @@ NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "4096"))
 TEMPERATURE = float(os.getenv("OLLAMA_TEMPERATURE", "0.3"))
 MAX_HISTORY = int(os.getenv("MAX_HISTORY_TURNS", "20"))
 
-app = FastAPI(title="CRAZYTOP Tier1", version="2.2")
+app = FastAPI(title="CRAZYTOP Tier1", version="2.1")
 
 
 class ChatIn(BaseModel):
@@ -51,6 +62,8 @@ class ChatIn(BaseModel):
     skill: str | None = None          # ép 1 skill cụ thể (nút Công cụ)
     use_memory: bool = True
     save_memory: bool = True
+    # "private" = chat riêng (bật hedge cho nhanh) | "group"/"channel" = tuần tự
+    chat_type: str = "private"
 
 
 class MemIn(BaseModel):
@@ -72,29 +85,143 @@ def _auth(authorization: str | None) -> None:
 
 
 async def _ollama(model: str, messages: list[dict[str, Any]]) -> dict:
-    payload = {
-        "model": model,
-        "messages": messages,
-        "stream": False,
-        "tools": TOOL_SPECS,
-        "keep_alive": KEEP_ALIVE,
-        "options": {"num_ctx": NUM_CTX, "temperature": TEMPERATURE},
-    }
-    async with httpx.AsyncClient(timeout=300) as c:
-        r = await c.post(f"{OLLAMA}/api/chat", json=payload)
-        r.raise_for_status()
-        return r.json()["message"]
+    """Lấy message kế tiếp từ model.
+
+    Brain tự quyết định đi cloud (router đa nhà) hay local (Ollama):
+    - cloud: tool qua giao thức văn bản [TOOL: …], brain parse thành tool_calls
+    - local: function calling gốc của Ollama
+    Cả hai đều trả cùng một dạng {"role","content","tool_calls"?} nên vòng lặp
+    tool bên dưới không phải sửa.
+    """
+    return await brain.complete(messages, model_hint=model, tool_specs=TOOL_SPECS)
+
+
+def _ollama_stream(model: str, messages: list[dict[str, Any]], chat_type: str = "private"):
+    """Trả về generator stream của Brain (chunk đúng format Ollama).
+
+    Cố ý KHÔNG bọc thêm `async for ... yield`: chat_stream gọi
+    `await stream.aclose()` để nhả kết nối, mà mỗi lớp generator lồng nhau là
+    thêm một tầng GeneratorExit phải đi qua. Khi lớp trong đang chờ httpx đọc
+    dở, aclose() sẽ treo ⇒ kết nối không được trả về pool ⇒ request sau chờ
+    mãi. Trả thẳng generator thì chỉ còn đúng một tầng.
+
+    chat_type quyết định hedge: "private" đua 2 nhà cho nhanh, "group"/"channel"
+    đi tuần tự để khỏi tốn quota gấp đôi.
+    """
+    return brain.stream(
+        messages, model_hint=model, tool_specs=TOOL_SPECS, chat_type=chat_type
+    )
+
+
+def _prepare(body: ChatIn) -> tuple[str, list[dict], list[dict[str, Any]], str, str]:
+    """Dựng 4 vòng: Ring 0 (prompt) + Ring 1 (skill) + Ring 3 (memory) + khoá ngôn ngữ."""
+    lang = body.lang if body.lang in ("vi", "en", "zh") else "vi"
+    memory.current_user.set(body.user_id or 0)
+
+    if body.skill:
+        chosen = [s for s in skills.load_all() if s["name"] == body.skill]
+    else:
+        chosen = skills.pick(body.message)
+
+    mem_block = memory.context_block(body.message, body.user_id) if body.use_memory and body.user_id else ""
+    work = memory.work_block(body.user_id) if body.use_memory and body.user_id else ""
+    system = build_system_prompt(
+        lang=lang, skills=chosen, memory_block=mem_block, user_name=body.user_name, work_block=work
+    )
+
+    model = body.model or pick_model(body.message)
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": system},
+        *body.history[-MAX_HISTORY:],
+        {"role": "user", "content": body.message},
+    ]
+    return lang, chosen, messages, model, mem_block
+
+
+def _log_turn(user_id: int, question: str, answer: str) -> None:
+    """Lưu cả câu hỏi lẫn câu trả lời vào memory_log.
+
+    Vì sao lưu cả câu trả lời: lớp recall (core/memory.py) đọc lại log này để
+    "nhớ việc" qua nhiều phiên. Chỉ lưu câu hỏi thì model biết đã bàn gì nhưng
+    không biết mình đã chốt/hứa gì. Cắt 300 ký tự cho nhẹ, không lưu file/thông
+    tin nhạy cảm (log ở đây chỉ là snippet hội thoại).
+    """
+    if not user_id:
+        return
+    try:
+        memory.log("chat", (question or "")[:300], user_id=user_id)
+        if answer:
+            memory.log("reply", answer[:300], user_id=user_id)
+    except Exception:  # noqa: BLE001 — log không bao giờ được làm hỏng chat
+        pass
+
+
+def _nd(obj: dict[str, Any]) -> str:
+    """1 dòng NDJSON cho stream."""
+    return json.dumps(obj, ensure_ascii=False) + "\n"
 
 
 @app.get("/health")
 async def health() -> dict:
+    """Health check: sống nếu ÍT NHẤT MỘT đường còn dùng được (local hoặc cloud).
+
+    Vì sao không chỉ kiểm tra Ollama nữa: giờ đã có 5 nhà cloud. Ollama chết mà
+    Groq sống thì bot vẫn trả lời được — báo ok:false lúc đó là báo sai, và
+    systemd/monitor sẽ restart vô ích.
+    """
+    local_ok = False
+    models: list[str] = []
+    local_err: str | None = None
     try:
         async with httpx.AsyncClient(timeout=5) as c:
             r = await c.get(f"{OLLAMA}/api/tags")
             models = [m["name"] for m in r.json().get("models", [])]
-        return {"ok": True, "models": models, "version": "2.2"}
+        local_ok = True
     except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": str(e), "version": "2.2"}
+        local_err = str(e)
+
+    b = brain.status()
+    cloud_ok = bool(b.get("chain"))
+    return {
+        "ok": local_ok or cloud_ok,
+        "version": "3.1",
+        "local": {"ok": local_ok, "models": models, "error": local_err},
+        "brain": b,
+        # --- tương thích ngược (v2.x) ---
+        # bot/main.py + vài script cũ đọc thẳng models/error ở cấp ngoài.
+        # Giữ 2 khoá này để nâng cấp không làm vỡ chỗ đang chạy; đừng xoá
+        # trước khi mọi consumer đã chuyển sang ["local"].
+        "models": models,
+        "error": local_err,
+    }
+
+
+@app.get("/brain/status")
+async def brain_status(authorization: str | None = Header(default=None)) -> dict:
+    """Chi tiết chuỗi provider đang xếp hạng + health từng nhà."""
+    _auth(authorization)
+    return {"ok": True, "brain": brain.status()}
+
+
+@app.get("/telemetry/stats")
+async def telemetry_stats(authorization: str | None = Header(default=None)) -> dict:
+    """Bao nhiêu lượt đã ghi, bao nhiêu mẫu đủ chất lượng để train."""
+    _auth(authorization)
+    if telemetry is None:
+        return {"ok": False, "error": "telemetry tắt"}
+    return telemetry.stats()
+
+
+@app.post("/telemetry/export")
+async def telemetry_export(
+    limit: int = 5000,
+    authorization: str | None = Header(default=None),
+) -> dict:
+    """Xuất data/telemetry_gold.jsonl ({"messages":[...]}) để đưa vào SFT."""
+    _auth(authorization)
+    if telemetry is None:
+        return {"ok": False, "error": "telemetry tắt"}
+    return telemetry.export_sft(limit=limit)
 
 
 @app.get("/skills")
@@ -131,40 +258,7 @@ async def memory_search(body: MemQuery, authorization: str | None = Header(defau
 async def chat(body: ChatIn, authorization: str | None = Header(default=None)) -> dict:
     _auth(authorization)
 
-    lang = body.lang if body.lang in ("vi", "en", "zh") else "vi"
-    if (body.message or "").strip().lower() in ("ping", "/ping", "ping!", "ping?"):
-        pong_map = {
-            "vi": "Pong! Bot đang hoạt động bình thường.",
-            "en": "Pong! Bot is online and ready.",
-            "zh": "Pong! 机器人在线并正常运行。",
-        }
-        return {
-            "answer": pong_map.get(lang, pong_map["vi"]),
-            "model": "instant",
-            "lang": lang,
-            "skills": [],
-            "memory_used": False,
-            "trace": [{"tool": "fast_ping", "ok": True}],
-        }
-    # mọi tool note_save/note_search trong lượt này ghi đúng user
-    memory.current_user.set(body.user_id or 0)
-
-    if body.skill:
-        chosen = [s for s in skills.load_all() if s["name"] == body.skill]
-    else:
-        chosen = skills.pick(body.message)
-
-    mem_block = memory.context_block(body.message, body.user_id) if body.use_memory and body.user_id else ""
-    system = build_system_prompt(
-        lang=lang, skills=chosen, memory_block=mem_block, user_name=body.user_name
-    )
-
-    model = body.model or pick_model(body.message)
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": system},
-        *body.history[-MAX_HISTORY:],
-        {"role": "user", "content": body.message},
-    ]
+    lang, chosen, messages, model, mem_block = _prepare(body)
     trace: list[dict[str, Any]] = []
 
     for _ in range(MAX_ROUNDS):
@@ -173,10 +267,24 @@ async def chat(body: ChatIn, authorization: str | None = Header(default=None)) -
         if not calls:
             answer = msg.get("content", "")
             if body.save_memory and body.user_id:
-                memory.log("chat", body.message[:200], user_id=body.user_id)
+                _log_turn(body.user_id, body.message, answer)
+            # ghi mẫu huấn luyện (đã che key/email/phone) — lỗi ghi không được làm hỏng chat
+            if telemetry is not None:
+                telemetry.record(
+                    user_text=body.message,
+                    answer=answer,
+                    lang=lang,
+                    provider=brain.provider,
+                    model=model,
+                    skills=skills.names(chosen),
+                    tool_trace=trace,
+                    system_prompt=messages[0].get("content", "") if messages else "",
+                    user_id=body.user_id,
+                )
             return {
                 "answer": answer,
                 "model": model,
+                "provider": brain.provider,
                 "lang": lang,
                 "skills": skills.names(chosen),
                 "memory_used": bool(mem_block),
@@ -223,303 +331,141 @@ async def chat(body: ChatIn, authorization: str | None = Header(default=None)) -
     }
 
 
-# ================================================================ ẢNH & FILE
-class VisionIn(BaseModel):
-    path: str
-    question: str = ""
-    lang: str = "vi"
-    user_id: int = 0
-    user_name: str = ""
+@app.post("/chat/stream")
+async def chat_stream(body: ChatIn, authorization: str | None = Header(default=None)):
+    """Như /chat nhưng nhả dần từng mẩu chữ (NDJSON) để bot hiện ngay, không bắt user đợi.
 
-
-class LinkIn(BaseModel):
-    text: str
-    lang: str = "vi"
-    user_id: int = 0
-    user_name: str = ""
-    question: str = ""
-
-
-class FileIn(BaseModel):
-    path: str
-    question: str = ""
-    lang: str = "vi"
-    user_id: int = 0
-    user_name: str = ""
-
-
-FILE_CHUNK_CHARS = int(os.getenv("FILE_CHUNK_CHARS", "3500"))
-FILE_MAX_CHUNKS = int(os.getenv("FILE_MAX_CHUNKS", "8"))
-FILE_SUMMARY_CHARS = int(os.getenv("FILE_SUMMARY_MAX_CHARS", "6000"))
-FILE_NUM_CTX = int(os.getenv("FILE_NUM_CTX", "8192"))
-
-FILE_RULES = """## CHẾ ĐỘ ĐỌC FILE NGƯỜI DÙNG GỬI
-Người dùng vừa gửi một file/ảnh và nội dung đã được trích ra bên dưới.
-- Chỉ dựa vào nội dung trích xuất; KHÔNG bịa thêm chi tiết không có trong file.
-- Nếu người dùng hỏi cụ thể thì trả lời đúng câu hỏi đó trước, chi tiết sau.
-- Nếu người dùng không hỏi gì (chỉ gửi file) thì tóm tắt 5–8 gạch đầu dòng: file là gì,
-  cấu trúc, nội dung chính, con số/tên riêng đáng chú ý.
-- Khi trích nội dung từ nhiều file, ghi rõ tên file.
-- Phần không đọc được (file nhị phân, PDF scan, file bị cắt) thì nói rõ là không đọc được,
-  đừng đoán.
-- Trả lời bằng ngôn ngữ của người dùng, giọng tự nhiên, không mở bài dài dòng.
-"""
-
-LINK_RULES = """## CHẾ ĐỘ ĐỌC LINK (GitHub / Google Drive)
-Nội dung từ link người dùng dán đã được hệ thống ĐỌC SẴN và đưa vào phần NGUỒN bên dưới.
-- Trả lời trực tiếp từ phần NGUỒN đó. KHÔNG gọi lại tool, KHÔNG xin thêm đường dẫn,
-  KHÔNG bảo người dùng chạy lệnh gì trên máy họ.
-- TUYỆT ĐỐI không bịa tên file, hàm, số dòng, nội dung không có trong NGUỒN.
-- Nếu người dùng chỉ dán link mà không hỏi gì: nói repo/file đó là gì, cấu trúc thư mục
-  (bullet), vài điểm đáng chú ý, và cách chạy/cài nếu đọc được từ README.
-- Nếu người dùng hỏi cụ thể (repo làm gì, file này xử lý gì, sửa chỗ nào...): trả lời đúng
-  câu hỏi trước, dẫn chứng bằng tên file trong NGUỒN, rồi mới tới chi tiết phụ.
-- Nếu chỉ đọc được một phần: nói rõ đã đọc file nào, phần nào chưa đọc, đừng đoán.
-- Nếu NGUỒN có mục LỖI: giải thích đúng lỗi đó bằng 1-2 câu và cách khắc phục ngắn gọn
-  (ví dụ repo riêng cần GITHUB_TOKEN, hoặc file Drive cần share quyền), KHÔNG coi là đã đọc được.
-- Trả lời bằng ngôn ngữ của người dùng, giọng tự nhiên, không mở bài dài dòng.
-"""
-
-
-async def _ollama_text(system: str, user: str) -> str:
-    """Gọi model text (không tool) — dùng riêng cho việc đọc/tóm tắt file."""
-    payload = {
-        "model": pick_model(user),
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-        "stream": False,
-        "keep_alive": KEEP_ALIVE,
-        "options": {"num_ctx": FILE_NUM_CTX, "temperature": 0.2},
-    }
-    async with httpx.AsyncClient(timeout=600) as c:
-        r = await c.post(f"{OLLAMA}/api/chat", json=payload)
-        r.raise_for_status()
-        return ((r.json().get("message") or {}).get("content") or "").strip()
-
-
-def _split_chunks(text: str, size: int, limit: int) -> list[str]:
-    """Cắt text theo ranh giới dòng, tối đa `limit` khối."""
-    chunks: list[str] = []
-    buf = ""
-    for line in text.splitlines(keepends=True):
-        if len(buf) + len(line) > size and buf:
-            chunks.append(buf)
-            buf = ""
-        buf += line
-        if len(chunks) >= limit:
-            break
-    if buf and len(chunks) < limit:
-        chunks.append(buf)
-    return chunks
-
-
-async def _answer_about_file(
-    text: str,
-    question: str,
-    lang: str,
-    user_name: str,
-    meta: str,
-    entries: list[str] | None = None,
-) -> str:
-    lang_name = {"vi": "tiếng Việt", "en": "English", "zh": "中文"}.get(lang, "tiếng Việt")
-    system = f"{build_system_prompt(lang=lang, user_name=user_name)}\n\n{FILE_RULES}"
-
-    body = text or ""
-    if len(body) > FILE_CHUNK_CHARS:
-        # map: tóm tắt từng khối → reduce: trả lời trên bản tóm tắt
-        chunks = _split_chunks(body, FILE_CHUNK_CHARS, FILE_MAX_CHUNKS)
-        parts: list[str] = []
-        for i, chunk in enumerate(chunks, 1):
-            try:
-                s = await _ollama_text(
-                    f"Bạn đang đọc phần {i}/{len(chunks)} của một tài liệu. "
-                    f"Tóm tắt trung thực, giữ số liệu/tên riêng/ý chính, tối đa 220 từ. "
-                    f"Viết bằng {lang_name}.",
-                    chunk,
-                )
-            except Exception:  # noqa: BLE001 — 1 khối lỗi không làm hỏng cả file
-                s = chunk[:600]
-            if s:
-                parts.append(f"[phần {i}] {s}")
-        body = "\n\n".join(parts)[:FILE_SUMMARY_CHARS]
-        note = "\n(Tài liệu dài — nội dung dưới đây là bản tóm tắt từng phần.)"
-    else:
-        note = ""
-
-    tree = ""
-    if entries:
-        tree = "\nDANH SÁCH FILE BÊN TRONG:\n" + "\n".join(f"- {e}" for e in entries[:120]) + "\n"
-
-    prompt = (
-        f"FILE NGƯỜI DÙNG GỬI: {meta}{tree}\n"
-        f"NỘI DUNG ĐỌC ĐƯỢC:{note}\n{body or '(không trích được chữ nào từ file)'}\n\n"
-        f"CÂU HỎI CỦA NGƯỜI DÙNG: "
-        f"{question.strip() or 'File này có nội dung gì? Tóm tắt giúp mình.'}"
-    )
-    return await _ollama_text(system, prompt)
-
-
-@app.get("/vision/status")
-async def vision_status() -> dict:
-    from app import vision as vision_mod
-
-    return {"ok": True, **vision_mod.status()}
-
-
-@app.post("/vision")
-async def vision_endpoint(body: VisionIn, authorization: str | None = Header(default=None)) -> dict:
-    """Nhìn 1 ảnh và trả lời câu hỏi về ảnh đó."""
+    Mỗi dòng là 1 JSON:
+      {"type":"start","model":..,"lang":..,"skills":[..]}
+      {"type":"delta","text":"..."}        # mẩu chữ mới
+      {"type":"reset"}                     # model gọi tool → bỏ phần nháp đã hiện
+      {"type":"tool","name":..,"ok":..}
+      {"type":"done","answer":"...","model":..,"skills":[..],"trace":[..],"truncated":bool}
+      {"type":"error","error":"...","partial":"..."}
+    """
     _auth(authorization)
-    from app import vision as vision_mod
-    from app.tools import _safe_path
+    lang, chosen, messages, model, _mem = _prepare(body)
 
-    lang = body.lang if body.lang in ("vi", "en", "zh") else "vi"
-    try:
-        p = _safe_path(body.path)
-    except PermissionError:
-        return {"ok": False, "error": "path_not_allowed"}
-    r = await vision_mod.see(p, question=body.question, lang=lang)
-    if not r.get("ok"):
-        return {"ok": False, "error": r.get("error") or "vision_unavailable"}
-    if body.user_id:
-        memory.log("vision", body.question[:200], user_id=body.user_id)
-    return {"ok": True, "answer": r["text"], "model": r.get("model"), "lang": lang}
+    async def gen():
+        t0 = time.monotonic()
+        trace: list[dict[str, Any]] = []
+        answer = ""
+        emitted = False          # đã nhả chữ nào cho client chưa
+        truncated = False
+        rounds = 0
+        forced = False
 
+        yield _nd({"type": "start", "model": model, "lang": lang, "skills": skills.names(chosen)})
 
-@app.post("/file")
-async def file_endpoint(body: FileIn, authorization: str | None = Header(default=None)) -> dict:
-    """Đọc file người dùng gửi: nén (zip/rar/7z/tar), docx/xlsx/pptx/pdf, text, ảnh."""
-    _auth(authorization)
-    from app import fileintel, vision as vision_mod
-    from app.tools import _safe_path
-
-    lang = body.lang if body.lang in ("vi", "en", "zh") else "vi"
-    try:
-        p = _safe_path(body.path)
-    except PermissionError:
-        return {"ok": False, "error": "path_not_allowed"}
-    if not p.exists():
-        return {"ok": False, "error": "file_not_found"}
-
-    kind = fileintel.kind_of(p)
-    if kind == "image":
-        r = await vision_mod.see(p, question=body.question, lang=lang)
-        if not r.get("ok"):
-            return {"ok": False, "error": r.get("error") or "vision_unavailable"}
-        return {"ok": True, "kind": "image", "answer": r["text"], "lang": lang}
-
-    if kind == "archive":
-        info = await asyncio.to_thread(fileintel.digest_archive, p)
-    elif kind in ("text", "office", "pdf"):
-        info = await asyncio.to_thread(fileintel.read_text_file, p)
-    else:
-        return {"ok": False, "error": "unsupported", "kind": kind,
-                "name": p.name, "ext": p.suffix.lower()}
-
-    if not info.get("ok"):
-        return {"ok": False, "error": info.get("error") or "read_failed", "name": p.name}
-
-    meta = fileintel.summarize_meta({**info, "name": p.name})
-    try:
-        answer = await _answer_about_file(
-            info.get("text") or "",
-            body.question,
-            lang,
-            body.user_name,
-            meta,
-            info.get("entries") or [],
-        )
-    except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": "model_unavailable", "detail": type(e).__name__}
-
-    if body.user_id:
-        memory.log("file", f"{p.name}: {body.question[:180]}", user_id=body.user_id)
-    return {
-        "ok": True,
-        "kind": kind,
-        "name": p.name,
-        "answer": answer,
-        "count": info.get("count"),
-        "entries": (info.get("entries") or [])[:100],
-        "files_read": info.get("files_read") or [],
-        "chars": info.get("chars"),
-        "truncated": bool(info.get("truncated")),
-        "lang": lang,
-    }
-
-@app.get("/github/status")
-async def github_status() -> dict:
-    from app import github
-
-    return github.status()
-
-
-@app.get("/drive/status")
-async def drive_status() -> dict:
-    from app import gdrive
-
-    return gdrive.status()
-
-
-async def _answer_about_link(ctx: dict, question: str, lang: str, user_name: str,
-                            captions: list[str]) -> str:
-    lang_name = {"vi": "tiếng Việt", "en": "English", "zh": "中文"}.get(lang, "tiếng Việt")
-    system = f"{build_system_prompt(lang=lang, user_name=user_name)}\n\n{LINK_RULES}"
-
-    body = "\n\n".join(ctx.get("blocks") or [])
-    if len(body) > FILE_CHUNK_CHARS * 2:
-        body = body[: FILE_CHUNK_CHARS * 2] + "\n(còn nữa, đã cắt bớt)"
-
-    if captions:
-        body += "\n\nMÔ TẢ ẢNH ĐÍNH KÈM:\n" + "\n".join(captions)
-    if ctx.get("errors"):
-        body += "\n\nLỖI KHI ĐỌC LINK:\n" + "\n".join(ctx["errors"])
-
-    prompt = (
-        f"NGƯỜI DÙNG DÁN LINK VÀ HỎI:\n"
-        f"{question.strip() or 'Link này có gì? Tóm tắt và giải thích giúp mình.'}\n\n"
-        f"NGUỒN ĐÃ ĐỌC ĐƯỢC:\n{body or '(không đọc được nội dung nào)'}\n\n"
-        f"Hãy trả lời bằng {lang_name}, bám sát NGUỒN, không bịa."
-    )
-    return await _ollama_text(system, prompt)
-
-
-@app.post("/link")
-async def link_endpoint(body: LinkIn, authorization: str | None = Header(default=None)) -> dict:
-    """Người dùng dán link GitHub / Google Drive: đọc thật rồi trả lời."""
-    _auth(authorization)
-    from app import links as links_mod
-    from app import vision as vision_mod
-
-    lang = body.lang if body.lang in ("vi", "en", "zh") else "vi"
-    ctx = await links_mod.build_context(body.text)
-    if not ctx["blocks"] and not ctx["errors"]:
-        return {"ok": False, "error": "no_link"}
-
-    captions: list[str] = []
-    for p in (ctx.get("images") or [])[:2]:
         try:
-            v = await vision_mod.see(p, question=ctx.get("question") or body.question, lang=lang)
-            captions.append(v["text"] if v.get("ok") else "(không xem được ảnh)")
-        except Exception:  # noqa: BLE001 — ảnh lỗi không chặn phần còn lại
-            captions.append("(không xem được ảnh)")
+            while True:
+                content = ""
+                calls: list[dict[str, Any]] = []
+                stream = _ollama_stream(model, messages, body.chat_type)
+                try:
+                    async for chunk in stream:
+                        msg = chunk.get("message") or {}
+                        piece = msg.get("content") or ""
+                        if piece:
+                            content += piece
+                            answer += piece
+                            emitted = True
+                            yield _nd({"type": "delta", "text": piece})
+                        if msg.get("tool_calls"):
+                            calls.extend(msg["tool_calls"])
+                        if chunk.get("done"):
+                            break
+                finally:
+                    # Đóng generator = nhả kết nối về pool. Phải có trần thời gian:
+                    # nếu generator đang kẹt trong httpx đọc dở, aclose() tạo ra một
+                    # task athrow không bao giờ xong ⇒ kết nối treo ⇒ request sau
+                    # của CÙNG process chờ mãi (đã tái hiện: test_streaming khựng
+                    # ở mục 2). 2s là đủ cho đường lành, quá 2s thì bỏ luôn.
+                    try:
+                        await asyncio.wait_for(stream.aclose(), timeout=2.0)
+                    except (asyncio.TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
+                        pass
 
-    try:
-        answer = await _answer_about_link(ctx, body.question or ctx.get("question") or "",
-                                          lang, body.user_name, captions)
-    except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": "model_unavailable", "detail": type(e).__name__}
+                if forced or not calls:
+                    break
 
-    if body.user_id:
-        memory.log("link", (body.text or "")[:180], user_id=body.user_id)
-    return {
-        "ok": True,
-        "answer": answer,
-        "lang": lang,
-        "sources": ctx.get("sources") or [],
-        "errors": ctx.get("errors") or [],
-        "images": ctx.get("images") or [],
-        "chars": sum(len(b) for b in ctx.get("blocks") or []),
-    }
+                # model gọi tool → phần chữ vừa nhả là nháp, bảo bot xoá rồi làm lại
+                if emitted:
+                    answer = ""
+                    emitted = False
+                    yield _nd({"type": "reset"})
+
+                messages.append({"role": "assistant", "content": content, "tool_calls": calls})
+                for tc in calls:
+                    fn = tc.get("function", {}) or {}
+                    name = fn.get("name", "")
+                    args = fn.get("arguments") or {}
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except json.JSONDecodeError:
+                            args = {}
+                    result = await call_tool(name, args)
+                    trace.append(
+                        {"tool": name, "args": args, "ok": result.get("ok"), "preview": str(result)[:240]}
+                    )
+                    yield _nd({"type": "tool", "name": name, "ok": bool(result.get("ok"))})
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "name": name,
+                            "content": json.dumps(result, ensure_ascii=False)[:20000],
+                        }
+                    )
+
+                rounds += 1
+                if rounds >= MAX_ROUNDS:
+                    # chạm trần tool → buộc trả lời bằng dữ liệu đã có
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "Đã chạm giới hạn công cụ. Hãy trả lời bằng những gì đã có, nêu rõ phần còn thiếu.",
+                        }
+                    )
+                    truncated = True
+                    forced = True
+
+            if body.save_memory and body.user_id and answer:
+                _log_turn(body.user_id, body.message, answer)
+
+            if telemetry is not None and answer:
+                telemetry.record(
+                    user_text=body.message,
+                    answer=answer,
+                    lang=lang,
+                    provider=brain.provider,
+                    model=model,
+                    ttft_ms=(time.monotonic() - t0) * 1000,
+                    skills=skills.names(chosen),
+                    tool_trace=trace,
+                    system_prompt=messages[0].get("content", "") if messages else "",
+                    user_id=body.user_id,
+                )
+
+            yield _nd(
+                {
+                    "type": "done",
+                    "answer": answer,
+                    "model": model,
+                    "provider": brain.provider,
+                    "lang": lang,
+                    "skills": skills.names(chosen),
+                    "trace": trace,
+                    "truncated": truncated,
+                    "elapsed": round(time.monotonic() - t0, 2),
+                }
+            )
+        except Exception as e:  # noqa: BLE001 — stream chết giữa đường vẫn không được treo bot
+            print(f"[chat/stream] lỗi: {e}")
+            yield _nd({"type": "error", "error": str(e)[:300], "partial": answer})
+
+    return StreamingResponse(
+        gen(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

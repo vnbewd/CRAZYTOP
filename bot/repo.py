@@ -120,6 +120,22 @@ def _init(c: sqlite3.Connection) -> None:
             status  TEXT DEFAULT 'pending',
             ts      TEXT
         );
+        -- v3.1: người được "dạy" qua /teach (hồ sơ do chủ bot tự nguyện lưu)
+        CREATE TABLE IF NOT EXISTS persons (
+            id        INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_id  INTEGER NOT NULL,
+            name      TEXT    NOT NULL,
+            full_name TEXT    DEFAULT '',
+            dob       TEXT    DEFAULT '',
+            cccd      TEXT    DEFAULT '',
+            phone     TEXT    DEFAULT '',
+            address   TEXT    DEFAULT '',
+            note      TEXT    DEFAULT '',
+            created   TEXT,
+            updated   TEXT,
+            UNIQUE(owner_id, name)
+        );
+        CREATE INDEX IF NOT EXISTS idx_persons_owner ON persons(owner_id, name);
         """
     )
     c.commit()
@@ -132,6 +148,39 @@ def _init(c: sqlite3.Connection) -> None:
                 c.commit()
         except sqlite3.OperationalError:
             pass
+
+    # v3.1 — migration cho /teach: bảng persons có thể đã tồn tại từ bản thử nghiệm
+    # thiếu cột. Chạy lặp lại nhiều lần vô hại (chỉ ALTER khi cột chưa có).
+    _migrate_persons(c)
+
+
+def _migrate_persons(c: sqlite3.Connection) -> list[str]:
+    """Bổ sung cột còn thiếu cho persons. Trả về danh sách cột vừa thêm (để log)."""
+    added: list[str] = []
+    want = {
+        "full_name": "ALTER TABLE persons ADD COLUMN full_name TEXT DEFAULT ''",
+        "dob": "ALTER TABLE persons ADD COLUMN dob TEXT DEFAULT ''",
+        "cccd": "ALTER TABLE persons ADD COLUMN cccd TEXT DEFAULT ''",
+        "phone": "ALTER TABLE persons ADD COLUMN phone TEXT DEFAULT ''",
+        "address": "ALTER TABLE persons ADD COLUMN address TEXT DEFAULT ''",
+        "note": "ALTER TABLE persons ADD COLUMN note TEXT DEFAULT ''",
+        "created": "ALTER TABLE persons ADD COLUMN created TEXT",
+        "updated": "ALTER TABLE persons ADD COLUMN updated TEXT",
+    }
+    try:
+        cols = {r[1] for r in c.execute("PRAGMA table_info(persons)").fetchall()}
+    except sqlite3.OperationalError:
+        return added
+    for col, ddl in want.items():
+        if col in cols:
+            continue
+        try:
+            c.execute(ddl)
+            c.commit()
+            added.append(col)
+        except sqlite3.OperationalError:
+            pass
+    return added
 
 
 # ---------------------------------------------------------------- users
@@ -475,3 +524,100 @@ def wipe_user(user_id: int) -> dict:
         con().commit()
     mem = memory.wipe(user_id)
     return {"chat": chat, "files": fl, "memory": mem}
+
+
+# ---------------------------------------------------------------- persons (/teach)
+
+PERSON_FIELDS = ("full_name", "dob", "cccd", "phone", "address", "note")
+
+
+def person_upsert(owner_id: int, name: str, **fields) -> int:
+    """Ghi hồ sơ theo (owner_id, name). Trường rỗng/Không truyền thì GIỮ giá trị cũ.
+
+    Cố ý merge chứ không ghi đè cả dòng: /teach nhiều lần để bổ sung từng trường là
+    cách dùng thật (lần 1 tên, lần 2 CCCD...), ghi đè sẽ xoá mất dữ liệu cũ.
+    """
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("name rỗng")
+    c = con()
+    now = globals()["now"]()
+    row = c.execute(
+        "SELECT id FROM persons WHERE owner_id=? AND lower(name)=lower(?)", (owner_id, name)
+    ).fetchone()
+    clean = {}
+    for f in PERSON_FIELDS:
+        v = fields.get(f)
+        if v is None:
+            continue
+        v = str(v).strip()
+        if v == "":
+            continue
+        clean[f] = v
+    if row:
+        pid = row[0]
+        if clean:
+            sets = ", ".join(f"{k}=?" for k in clean)
+            c.execute(
+                f"UPDATE persons SET {sets}, updated=? WHERE id=?",
+                (*clean.values(), now, pid),
+            )
+            c.commit()
+        return pid
+    cur = c.execute(
+        "INSERT INTO persons(owner_id, name, full_name, dob, cccd, phone, address, note, created, updated) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (
+            owner_id, name,
+            clean.get("full_name", ""), clean.get("dob", ""), clean.get("cccd", ""),
+            clean.get("phone", ""), clean.get("address", ""), clean.get("note", ""),
+            now, now,
+        ),
+    )
+    c.commit()
+    return cur.lastrowid
+
+
+def person_get(owner_id: int, name: str) -> dict | None:
+    c = con()
+    r = c.execute(
+        "SELECT id, name, full_name, dob, cccd, phone, address, note, created, updated "
+        "FROM persons WHERE owner_id=? AND lower(name)=lower(?)",
+        (owner_id, (name or "").strip()),
+    ).fetchone()
+    return dict(r) if r else None
+
+
+def person_search(owner_id: int, query: str = "", limit: int = 10) -> list[dict]:
+    """Tìm gần đúng: khớp name hoặc full_name (LIKE). Rỗng = lấy mới nhất."""
+    c = con()
+    q = (query or "").strip()
+    if q:
+        like = f"%{q}%"
+        rows = c.execute(
+            "SELECT id, name, full_name, dob, cccd, phone, address, note, created, updated "
+            "FROM persons WHERE owner_id=? AND (name LIKE ? OR full_name LIKE ? OR phone LIKE ?) "
+            "ORDER BY updated DESC, id DESC LIMIT ?",
+            (owner_id, like, like, like, limit),
+        ).fetchall()
+    else:
+        rows = c.execute(
+            "SELECT id, name, full_name, dob, cccd, phone, address, note, created, updated "
+            "FROM persons WHERE owner_id=? ORDER BY updated DESC, id DESC LIMIT ?",
+            (owner_id, limit),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def person_delete(owner_id: int, name: str) -> int:
+    c = con()
+    cur = c.execute(
+        "DELETE FROM persons WHERE owner_id=? AND lower(name)=lower(?)", (owner_id, (name or "").strip())
+    )
+    c.commit()
+    return cur.rowcount
+
+
+def persons_count(owner_id: int) -> int:
+    c = con()
+    return c.execute("SELECT COUNT(*) FROM persons WHERE owner_id=?", (owner_id,)).fetchone()[0]

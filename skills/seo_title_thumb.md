@@ -1,7 +1,7 @@
 ---
 name: seo_title_thumb
 title: Tiêu đề, mô tả, hashtag, chữ thumbnail (YouTube/TikTok/FB)
-triggers: tiêu đề, title, seo, mô tả, description, hashtag, thumbnail, ảnh bìa, tag, tìm kiếm
+triggers: tiêu đề, title, seo, description, thumbnail, ảnh bìa, tag, tìm kiếm
 tools: fetch_url
 priority: 11
 version: 1

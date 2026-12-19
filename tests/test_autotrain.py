@@ -13,6 +13,9 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import argparse
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import sys
 import tempfile
 from pathlib import Path
@@ -237,6 +240,62 @@ def main() -> int:
                (root / ".env").read_text(encoding="utf-8") == before)
         else:
             ck("promote --yes: có ollama nên bỏ qua nhánh chặn", True)
+
+        # ------------------------------------------- 9. eval tự động sau mỗi lần train
+        os.environ["AUTOTRAIN_ROOT"] = str(root)
+        sys.path.insert(0, str(REPO / "training"))
+        import importlib
+        A = importlib.import_module("autotrain")   # đọc AUTOTRAIN_ROOT lúc import
+        jobdir = job
+        (jobdir / "out").mkdir(exist_ok=True)
+        (jobdir / "out" / "model.gguf").write_bytes(b"GGUF-gia")
+
+        class _H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def _j(self, obj):
+                raw = json.dumps(obj).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                self.wfile.flush()
+
+            def do_GET(self):
+                self._j({"ok": True})
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", 0))
+                self.rfile.read(n)
+                self._j({"answer": "ok", "model": "crazytop-lora:3b", "skills": [], "trace": []})
+
+        api = HTTPServer(("127.0.0.1", 0), _H)
+        threading.Thread(target=api.serve_forever, daemon=True).start()
+        ns = argparse.Namespace(
+            model="crazytop-lora:3b", api=f"http://127.0.0.1:{api.server_address[1]}",
+            token="x", timeout=10.0, health_timeout=3.0, threshold=3.0,
+            notify=False, admin_id=0,
+        )
+        rec_dead = A.auto_eval_after_train(jobdir, argparse.Namespace(
+            model="crazytop-lora:3b", api="http://127.0.0.1:9", token="x",
+            timeout=2.0, health_timeout=0.5, threshold=3.0, notify=False, admin_id=0))
+        ck("train xong: API chết thì eval bỏ qua, không crash", rec_dead["eval"] == "skipped",
+           str(rec_dead.get("reason"))[:120])
+        ck("train xong: vẫn tìm ra file gguf", rec_dead["gguf"].endswith("model.gguf"))
+        rec_live = A.auto_eval_after_train(jobdir, ns)
+        ck("train xong: tự chấm điểm khi API sống", rec_live["eval"] == "done", str(rec_live)[:140])
+        ck("train xong: eval ghi điểm + số mẫu", rec_live["score"] >= 0 and rec_live["n"] == 19)
+        stA = A.load_state()
+        ck("train xong: state có last_eval", stA["last_eval"]["model"] == "crazytop-lora:3b")
+        # baseline đã có từ mục eval (stub=100) ⇒ train-eval KHÔNG được ghi đè mốc cũ
+        ck("train xong: giữ nguyên baseline cũ", stA["baseline_score"] == 100.0, str(stA["baseline_score"]))
+        ck("train xong: có delta so baseline", rec_live["delta"] is not None)
+        p_no = run(root, "train", "--no-eval", "--help")
+        ck("train có cờ --no-eval", p_no.returncode == 0)
 
         # ---------------------------------------------------------- 9. golden set hợp lệ
         gold = [json.loads(l) for l in (root / "training/golden_set.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]

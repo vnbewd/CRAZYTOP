@@ -88,7 +88,12 @@ fi
 
 # ---------------------------------------------------------------- 6. .env
 if [[ ! -f "$APP_DIR/.env" ]]; then
-  cp "$APP_DIR/.env.example" "$APP_DIR/.env"
+  if [[ -f "$APP_DIR/.env.example" ]]; then
+    cp "$APP_DIR/.env.example" "$APP_DIR/.env"
+  else
+    warn "Thiếu .env.example — tạo .env tối thiểu, nhớ điền các mục còn lại."
+    printf 'BOT_TOKEN=\nADMIN_CHAT_ID=0\nAI_URL=http://127.0.0.1:8100\nCRAZYTOP_TOKEN=\n' > "$APP_DIR/.env"
+  fi
   chmod 600 "$APP_DIR/.env"
   chown "$APP_USER:$APP_USER" "$APP_DIR/.env"
   TOKEN=$(python3 -c "import secrets;print(secrets.token_urlsafe(32))")

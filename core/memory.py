@@ -20,9 +20,13 @@ import re
 import sqlite3
 import threading
 import time
+import unicodedata
 from pathlib import Path
 
-DB_PATH = Path(os.getenv("MEMORY_DB", os.path.join(os.getenv("CRAZYTOP_WORKDIR", "./data"), "memory.sqlite3")))
+# Dòng rỗng trong .env ("MEMORY_DB=") = chưa đặt → dùng mặc định ./data/memory.sqlite3
+MEM_DB_RAW = os.getenv("MEMORY_DB") or ""
+WORKDIR_RAW = os.getenv("CRAZYTOP_WORKDIR") or "./data"
+DB_PATH = Path(MEM_DB_RAW or os.path.join(WORKDIR_RAW, "memory.sqlite3"))
 MAX_CHARS = int(os.getenv("MEMORY_MAX_CHARS", "2000"))
 DEDUPE_RATIO = float(os.getenv("MEMORY_DEDUPE_RATIO", "0.92"))
 
@@ -77,6 +81,18 @@ def con() -> sqlite3.Connection:
                     detail  TEXT,
                     ts      TEXT DEFAULT (datetime('now'))
                 );
+                -- v3.1: việc đang làm dở (worklog). Khác "memory" ở chỗ có trạng thái
+                -- và được nạp vào prompt MỌI lượt, để model không hỏi lại "đang làm gì".
+                CREATE TABLE IF NOT EXISTS work (
+                    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id BIGINT NOT NULL,
+                    title   TEXT   NOT NULL,
+                    status  TEXT   NOT NULL DEFAULT 'open',
+                    detail  TEXT   DEFAULT '',
+                    created TEXT   DEFAULT (datetime('now')),
+                    updated TEXT   DEFAULT (datetime('now'))
+                );
+                CREATE INDEX IF NOT EXISTS idx_work_user ON work(user_id, status, id);
                 """
             )
             _con.commit()
@@ -192,8 +208,173 @@ def recent(user_id: int | None = None, limit: int = 5, kinds: tuple[str, ...] = 
     ]
 
 
-def context_block(message: str, user_id: int | None = None, max_chars: int = 1800) -> str:
-    """Khối chữ để nhét vào system prompt: ghim (pref/project/decision) + khớp câu hỏi."""
+# ---------------------------------------------------------------- worklog (v3.1)
+
+TASK_STATUS = ("open", "doing", "waiting", "done", "dropped")
+
+
+def task_save(title: str, detail: str = "", status: str = "open", user_id: int | None = None) -> dict:
+    """Ghi/cập nhật 1 việc đang làm. Cùng user + cùng title (đã chuẩn hoá) thì update."""
+    uid = user_id if user_id is not None else current_user.get()
+    title = (title or "").strip()[:200]
+    if not uid:
+        return {"ok": False, "error": "thiếu user_id"}
+    if not title:
+        return {"ok": False, "error": "thiếu tiêu đề việc"}
+    if status not in TASK_STATUS:
+        status = "open"
+    c = con()
+    row = c.execute(
+        "SELECT id FROM work WHERE user_id=? AND lower(title)=lower(?) LIMIT 1", (uid, title)
+    ).fetchone()
+    if row:
+        c.execute(
+            "UPDATE work SET status=?, detail=?, updated=datetime('now') WHERE id=?",
+            (status, (detail or "")[:MAX_CHARS], row[0]),
+        )
+        c.commit()
+        return {"ok": True, "id": row[0], "updated": True, "status": status}
+    cur = c.execute(
+        "INSERT INTO work(user_id, title, status, detail) VALUES (?,?,?,?)",
+        (uid, title, status, (detail or "")[:MAX_CHARS]),
+    )
+    c.commit()
+    return {"ok": True, "id": cur.lastrowid, "created": True, "status": status}
+
+
+def task_list(user_id: int | None = None, limit: int = 12, include_done: bool = False) -> dict:
+    uid = user_id if user_id is not None else current_user.get()
+    if not uid:
+        return {"ok": False, "error": "thiếu user_id", "tasks": []}
+    c = con()
+    sql = "SELECT id, title, status, detail, created, updated FROM work WHERE user_id=?"
+    args: list = [uid]
+    if not include_done:
+        sql += " AND status NOT IN ('done','dropped')"
+    sql += " ORDER BY updated DESC, id DESC LIMIT ?"
+    args.append(limit)
+    rows = c.execute(sql, args).fetchall()
+    return {
+        "ok": True,
+        "count": len(rows),
+        "tasks": [
+            {
+                "id": r[0], "title": r[1], "status": r[2], "detail": r[3],
+                "created": r[4], "updated": r[5],
+            }
+            for r in rows
+        ],
+    }
+
+
+def task_done(task_id_or_title: str, user_id: int | None = None) -> dict:
+    """Đóng việc theo id (số) hoặc theo tiêu đề gần đúng."""
+    uid = user_id if user_id is not None else current_user.get()
+    if not uid:
+        return {"ok": False, "error": "thiếu user_id"}
+    key = (task_id_or_title or "").strip()
+    if not key:
+        return {"ok": False, "error": "thiếu id/tiêu đề"}
+    c = con()
+    if key.isdigit():
+        cur = c.execute(
+            "UPDATE work SET status='done', updated=datetime('now') "
+            "WHERE id=? AND user_id=? AND status!='done'",
+            (int(key), uid),
+        )
+        c.commit()
+        return {"ok": cur.rowcount > 0, "id": int(key)}
+    rows = c.execute(
+        "SELECT id, title FROM work WHERE user_id=? AND status NOT IN ('done','dropped') "
+        "ORDER BY updated DESC LIMIT 20",
+        (uid,),
+    ).fetchall()
+    best, score = None, 0.0
+    for rid, title in rows:
+        s = _similar(key, title)
+        if s > score:
+            best, score = rid, s
+    if not best or score < 0.34:
+        return {"ok": False, "error": "không tìm thấy việc khớp", "candidates": [r[1] for r in rows[:5]]}
+    c.execute("UPDATE work SET status='done', updated=datetime('now') WHERE id=?", (best,))
+    c.commit()
+    return {"ok": True, "id": best, "matched": score}
+
+
+def work_block(user_id: int | None = None, limit: int = 6) -> str:
+    """Khối 'VIỆC ĐANG DỞ' nạp mọi lượt — chữa bệnh 'AI không nhớ đang làm gì'."""
+    uid = user_id if user_id is not None else current_user.get()
+    if not uid:
+        return ""
+    items = task_list(uid, limit=limit).get("tasks", [])
+    if not items:
+        return ""
+    label = {"open": "mới", "doing": "đang làm", "waiting": "chờ", "done": "xong", "dropped": "bỏ"}
+    lines = []
+    for it in items:
+        line = f"- #{it['id']} [{label.get(it['status'], it['status'])}] {it['title']}"
+        if it.get("detail"):
+            line += f" — {it['detail'][:160]}"
+        line += f" (cập nhật {it['updated']})"
+        lines.append(line)
+    return (
+        "## VIỆC ĐANG DỞ CỦA NGƯỜI DÙNG NÀY (bạn đã làm hoặc đang phối hợp — nối tiếp, "
+        "đừng hỏi lại 'đang làm gì'):\n" + "\n".join(lines)
+    )
+
+
+def _ascii(s: str) -> str:
+    """Bỏ dấu tiếng Việt để so từ khoá kiểu 'nho' khớp 'nhớ'."""
+    s = (s or "").lower().replace("đ", "d")
+    return "".join(ch for ch in unicodedata.normalize("NFD", s) if unicodedata.category(ch) != "Mn")
+
+
+_RECALL_HINTS = (
+    "nho", "tiep", "hom qua", "luc nay", "luc truoc", "cai do", "cai nay", "vu ",
+    "dang lam", "lam den dau", "toi dau", "do dang", "con gi", "truoc do", "ban nãy",
+    "remember", "continue", "last time", "where were we", "what were we",
+)
+
+
+def _is_recall(message: str) -> bool:
+    a = _ascii(message)
+    return any(h in a for h in _RECALL_HINTS)
+
+
+def recent_turns(user_id: int | None = None, limit: int = 10) -> list[dict]:
+    """Lịch sử hội thoại ĐÃ LƯU (qua được nhiều phiên), lấy từ memory_log.
+
+    Bot đã lưu tin nhắn trong DB riêng, nhưng chỉ 12 lượt gần nhất và không dùng
+    khi thiếu user_id. Lớp này để 'nhớ việc hôm qua' hoạt động cả khi bot restart.
+    """
+    uid = user_id if user_id is not None else current_user.get()
+    if not uid:
+        return []
+    c = con()
+    rows = c.execute(
+        "SELECT action, detail, ts FROM memory_log WHERE user_id=? AND action IN ('chat','reply') "
+        "ORDER BY id DESC LIMIT ?",
+        (uid, limit * 2),
+    ).fetchall()
+    out: list[dict] = []
+    for action, detail, ts in rows:
+        detail = (detail or "").strip()
+        if not detail:
+            continue
+        out.append({"role": "user" if action == "chat" else "assistant", "text": detail[:300], "ts": ts})
+    out.reverse()
+    return out
+
+
+def context_block(message: str, user_id: int | None = None, max_chars: int = 2000) -> str:
+    """Khối chữ để nhét vào system prompt: ghim (pref/project/decision) + khớp câu hỏi.
+
+    v3.1 thêm 2 thứ để chữa 'AI không nhớ việc':
+      - Khi câu hỏi là câu gợi nhớ ("nhớ không", "tiếp đi", "hôm qua"...) thì nạp
+        thêm các lượt trao đổi gần nhất đã lưu → trả lời được việc của phiên trước.
+      - Khi FTS không khớp gì (câu ngắn, đại từ) cũng nạp lượt gần nhất thay vì
+        trả rỗng.
+    """
     uid = user_id if user_id is not None else current_user.get()
     if not uid:
         return ""
@@ -208,9 +389,22 @@ def context_block(message: str, user_id: int | None = None, max_chars: int = 180
         lines.append(f"- [{item['kind']}] {item['text']} ({item['created']})")
         if sum(len(x) for x in lines) > max_chars:
             break
+
+    need_recall = _is_recall(message) or not hit
+    turns: list[str] = []
+    if need_recall:
+        for t in recent_turns(uid, limit=8):
+            who = "người dùng" if t["role"] == "user" else "bạn"
+            turns.append(f"- {who}: {t['text']}")
+        if turns:
+            lines.append("\nGẦN ĐÂY ĐÃ TRAO ĐỔI (để nối tiếp, không nhắc lại máy móc):")
+            lines.extend(turns)
+
     if not lines:
         return ""
-    return "Dữ kiện đã lưu về người dùng này (dùng khi liên quan, đừng nhắc lại máy móc):\n" + "\n".join(lines)
+    head = "Dữ kiện đã lưu về người dùng này (dùng khi liên quan, đừng nhắc lại máy móc):\n"
+    return head + "\n".join(lines)
+
 
 
 def wipe(user_id: int) -> int:

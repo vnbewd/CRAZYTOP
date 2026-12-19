@@ -1,0 +1,359 @@
+# ============================================================================
+# CRAZYTOP BRAIN v3.0 — HƯỚNG DẪN TÍCH HỢP
+# Router đa nhà cung cấp + Streaming + Telemetry huấn luyện
+# ============================================================================
+# Đọc hết file này mất ~10 phút. Làm theo đúng thứ tự mất ~15 phút.
+# Không cần đọc code trước, nhưng nên xem mục 7 (những gì CHƯA làm được).
+
+
+## 1. GÓI NÀY LÀ GÌ
+
+Đây là bản vá (overlay) — giải nén đè lên repo CRAZYTOP hiện có.
+KHÔNG phải bản viết lại. Toàn bộ code cũ của bạn giữ nguyên, chỉ thay 6 file
+và thêm 3 file:
+
+THAY:
+  app/server.py              ← chỉ sửa 4 chỗ (xem mục 8)
+  core/system_prompt.txt     ← Ring 0 lên v3.0
+  .env.example               ← thêm cấu hình provider
+
+THÊM MỚI:
+  app/brain.py               ← lớp chọn nhà cung cấp (Ring 2.5)
+  app/telemetry.py           ← biến lượt chat thành mẫu huấn luyện (Ring 3.5)
+  core/system_prompt.v3.txt  ← bản v3.0 (bản chính)
+  core/system_prompt.v2.2.backup.txt  ← bản cũ để rollback
+  crazytop_ai/               ← router v1.0 (13 file, đã test 13/13 ở đợt trước)
+  tests/test_brain.py        ← 77 test hàm thuần
+  tests/test_e2e.py          ← 22 test chuỗi giảm cấp
+
+Tổng: 99 test, chạy trong 1,1 giây, không cần mạng, không cần API key.
+
+
+## 2. VÌ SAO LÀM THEO CÁCH NÀY (không sửa thẳng vào server.py)
+
+server.py của bạn đang chạy ĐÚNG: vòng lặp tool 6 lượt, reset khi gọi tool,
+chạm trần thì buộc trả lời. Sửa vào đó = rủi ro hỏng thứ đang chạy.
+
+Nên brain.py chỉ thay ĐÚNG MỘT việc: "lấy message kế tiếp từ model ở đâu".
+Còn vòng lặp tool, memory, skills, format — giữ nguyên 100%.
+
+Nhờ vậy nếu brain.py có lỗi, bạn comment 2 dòng là quay về Ollama thuần,
+bot vẫn chạy. Không phải rollback cả repo.
+
+
+## 3. CÀI ĐẶT (3 bước)
+
+### Bước 1 — Sao lưu
+
+    cd /opt/crazytop                 # hoặc thư mục project của bạn
+    tar czf ~/crazytop-backup-$(date +%F-%H%M).tar.gz .
+
+Làm bước này trước, đừng bỏ. 30 giây đổi lấy khả năng quay lại.
+
+### Bước 2 — Giải nén đè
+
+    unzip -o CrazyTop_Brain_Router_v2.0.zip -d /opt/crazytop
+
+File .zip có sẵn cấu trúc thư mục đúng (app/, core/, crazytop_ai/, tests/),
+nên giải nén vào gốc project là đúng chỗ.
+
+### Bước 3 — Cài thư viện + cấu hình
+
+    pip install -r requirements.txt        # cần httpx>=0.27 (đã có sẵn từ trước)
+    cp .env.example .env                   # nếu chưa có .env
+    nano .env                              # điền ít nhất 1 key (xem mục 4)
+    chmod 600 .env
+
+Xong. Không cần build, không cần migrate DB.
+
+
+## 4. ĐIỀN API KEY — CHỈ CẦN 1 LÀ CHẠY
+
+Điền càng nhiều càng ít bị chặn quota. Không có key nào thì vẫn chạy
+bằng Ollama local như cũ, không lỗi.
+
+| Nhà | Lấy key ở đâu | Free tier | Ghi chú |
+|---|---|---|---|
+| Groq | console.groq.com/keys | ~14k req/ngày | Nhanh nhất (300-500 tok/s) |
+| Cerebras | cloud.cerebras.ai | token/ngày lớn | Nhanh thứ 2 |
+| Gemini | aistudio.google.com/apikey | 1M TPM | Context lớn nhất, hợp prompt dài |
+| Mistral | console.mistral.ai | có | Ổn định |
+| DeepSeek | platform.deepseek.com | rẻ, không free | Trả tiền, chất lượng cao |
+
+⚠️ THỨ TỰ QUAN TRỌNG — đừng để Groq đầu chỉ vì nó nhanh:
+
+Ring 0 (6,7KB) + Ring 1 (tới 6KB) + Ring 3 (1,8KB) ≈ 2.600–5.000 token
+mỗi lượt. Groq free tier giới hạn ~12.000 TPM với llama-3.3-70b
+→ chỉ 2–3 lượt/phút là hết.
+
+Nên đặt trong .env (hoặc sửa ROUTER_ORDER nếu router hỗ trợ):
+    Gemini → Cerebras → Groq → Mistral → DeepSeek → Ollama
+
+Gemini free 1M TPM / 15 RPM chịu được prompt dài tốt hơn hẳn.
+
+Kiểm tra lại sau khi điền:
+
+    curl -s http://127.0.0.1:8100/brain/status \
+      -H "Authorization: Bearer $CRAZYTOP_TOKEN" | python3 -m json.tool
+
+Kết quả đúng phải thấy "chain": ["gemini", "cerebras", "groq", ...]
+Nhà nào không có key thì tự động không xuất hiện — không phải lỗi.
+
+
+## 5. KIỂM TRA TRƯỚC KHI CHẠY BOT (bắt buộc)
+
+### 5.1 — Test offline (1 giây, không cần key)
+
+    cd /opt/crazytop
+    python3 tests/test_brain.py
+    python3 tests/test_e2e.py
+
+Phải ra:
+    KẾT QUẢ: 77/77 pass, 0 fail
+    KẾT QUẢ: 22/22 pass, 0 fail
+
+Nếu fail → ĐỪNG chạy bot, gửi mình output. 99 test này phủ: parse tool
+(gồm JSON hỏng, dấu ] trong chuỗi, escape), lọc stream (thẻ bị cắt vụn
+từng ký tự), che key/email/SĐT/CCCD/thẻ, chấm điểm chất lượng, khử trùng
+simhash, cắt context, chuỗi 429→500→thành công, và trường hợp tất cả chết.
+
+### 5.2 — Test thật (cần key)
+
+    # Khởi động server
+    uvicorn app.server:app --host 127.0.0.1 --port 8100
+
+    # Terminal khác
+    curl -s http://127.0.0.1:8100/health | python3 -m json.tool
+
+Phải thấy "ok": true và "brain": {"chain": [...]}.
+
+    # Hỏi thử
+    curl -s -X POST http://127.0.0.1:8100/chat \
+      -H "Content-Type: application/json" \
+      -H "Authorization: Bearer $CRAZYTOP_TOKEN" \
+      -d '{"message":"Xin chào, bạn là ai?","lang":"vi","user_id":1}' \
+      | python3 -m json.tool
+
+Phải thấy "answer" có nội dung và "provider" là tên nhà đã trả lời.
+
+### 5.3 — Test stream (phần quan trọng nhất)
+
+    curl -N -X POST http://127.0.0.1:8100/chat/stream \
+      -H "Content-Type: application/json" \
+      -H "Authorization: Bearer $CRAZYTOP_TOKEN" \
+      -d '{"message":"Đếm từ 1 đến 10","lang":"vi","user_id":1}'
+
+Phải thấy chữ hiện dần từng mẩu ({"type":"delta",...}), KHÔNG phải
+im 5 giây rồi ra cả cục. Nếu ra cả cục → đang chạy local, chưa lên cloud.
+
+### 5.4 — Test giảm cấp (nghiệm thu quan trọng nhất)
+
+Đây là bước chứng minh "tự chuyển nhà" thật sự hoạt động:
+
+    1. Vào .env, xoá tạm key của nhà đang đứng đầu chuỗi
+    2. systemctl restart crazytop
+    3. Hỏi lại câu trên
+
+Kết quả đúng: vẫn trả lời được, chỉ chậm hơn (phải thử nhà đầu rồi mới nhảy).
+
+Nếu bước này fail thì "đa nhà cung cấp" chỉ là trang trí — quay lại mục 4
+xem đã điền key chưa.
+
+
+## 6. TELEMETRY — "DÙNG API KEY CŨNG LÀ ĐANG TRAIN"
+
+Bạn yêu cầu điều này, và mình làm đúng nghĩa đen: mỗi lượt chat được ghi
+thành một mẫu huấn luyện, NHƯNG chỉ khi đủ chất lượng.
+
+### Cách hoạt động
+
+    Mỗi lượt chat
+        ↓
+    telemetry.record()          ← ghi vào data/telemetry.jsonl
+        ↓
+    1. CHE dữ liệu              key/email/SĐT/CCCD/thẻ/JWT/password → [KEY] [EMAIL] ...
+    2. CHẤM ĐIỂM (0..1)         ngắn quá, mở bài xấu, sai ngôn ngữ,
+                                nhận đã dùng tool mà không có tool → trừ điểm
+    3. KHỬ TRÙNG (simhash)      câu gần giống đã có → bỏ
+        ↓
+    quality >= 0.55  →  trainable: true
+        ↓
+    export  →  data/telemetry_gold.jsonl  ({"messages":[...]})
+
+### Lệnh
+
+    # Xem đã ghi được bao nhiêu
+    curl -s http://127.0.0.1:8100/telemetry/stats \
+      -H "Authorization: Bearer $CRAZYTOP_TOKEN" | python3 -m json.tool
+
+    # Xuất tập train
+    curl -s -X POST "http://127.0.0.1:8100/telemetry/export?limit=5000" \
+      -H "Authorization: Bearer $CRAZYTOP_TOKEN" | python3 -m json.tool
+
+    # Kết quả: data/telemetry_gold.jsonl
+    # Đưa file này vào pipeline SFT hiện có (training/gen_sft.py)
+
+### Vì sao KHÔNG ghi thẳng vào training/sft.jsonl
+
+File đó là đầu ra của gen_sft.py (có chunk, có kiểm tra schema riêng).
+Ghi thẳng vào = trộn 2 nguồn khác schema = pipeline đọc lỗi.
+Nên telemetry ghi riêng, export riêng, bạn chủ động trộn khi muốn.
+
+### Tắt telemetry
+
+    CRAZYTOP_TELEMETRY=0
+
+Tắt khi: chạy cho khách, dữ liệu nhạy cảm, hoặc đĩa sắp đầy.
+Mặc định BẬT vì bạn muốn dùng nó để train.
+
+### Cảnh báo thật
+
+Telemetry KHÔNG làm model khôn lên. Nó chỉ gom dữ liệu.
+Muốn khôn lên phải: export → train LoRA → eval so baseline → promote.
+Đó là pipeline RIÊNG (bạn đã có training/autotrain.py).
+Không có bước đó thì đây chỉ là file log đẹp.
+
+
+## 7. NHỮNG GÌ CHƯA LÀM ĐƯỢC (nói thẳng)
+
+### 7.1 — Mình KHÔNG chạy được code của bạn
+
+Repo bạn upload là code của bạn. Mình đọc, sửa, kiểm tra cú pháp (compile)
+được, nhưng KHÔNG chạy nó — đây là quy định của nền tảng, không phải mình
+lười hay sợ.
+
+Nghĩa là: 99 test ở mục 5.1 là test phần MÌNH viết (brain.py, telemetry.py,
+router). Còn server.py của bạn có chạy đúng khi ghép vào hay không thì
+BẠN phải chạy mục 5.2–5.4 mới biết.
+
+Mình đã làm phần tối đa có thể: compile toàn bộ (không lỗi cú pháp),
+và viết test e2e dùng provider giả để chứng minh logic giảm cấp đúng.
+
+### 7.2 — Chưa có số đo thật về tốc độ
+
+Mình không có key của bạn nên không đo được TTFT thật từng nhà.
+Sau khi cài, chạy cái này để có số của chính bạn:
+
+    cd /opt/crazytop
+    python3 -m crazytop_ai.cli bench --runs 3
+
+Nó in ra bảng: nhà nào nhanh nhất, tỉ lệ thành công, độ lệch.
+Đó mới là số đáng tin — không phải số mình đoán.
+
+### 7.3 — Chưa làm: hedge song song
+
+Trong 3 lựa chọn mình hỏi bạn đợt trước (hedge / tuần tự), bản này là
+TUẦN TỰ. Lý do: hedge gửi 2 request cho mỗi câu → tốn gấp đôi quota free,
+mà free tier đang là nút thắt của bạn.
+
+Muốn bật hedge thì nói — mình thêm ~40 dòng vào brain.py.
+
+### 7.4 — Chưa làm: dịch prompt sang tiếng Anh
+
+Ring 0 hiện là tiếng Việt. Model nào cũng hiểu, nhưng tốn token hơn
+tiếng Anh khoảng 1,4 lần. Nếu bạn muốn tối ưu token, mình dịch Ring 0
+sang tiếng Anh, giữ nguyên cấu trúc 12 mục, và viết test so sánh
+hành vi trước/sau để chắc không đổi giọng.
+
+### 7.5 — Chưa làm: eval tự động sau train
+
+Pipeline promote/rollback có sẵn ở training/autotrain.py (bạn đã có),
+mình chưa nối vào. Cần thì làm tiếp.
+
+
+## 8. SERVER.PY ĐÃ SỬA NHỮNG GÌ (để bạn review)
+
+Chỉ 4 chỗ, không đụng vòng lặp tool:
+
+    1. Thêm import:
+       from app.brain import brain
+       try: from app import telemetry
+       except: telemetry = None
+
+    2. _ollama()          → return await brain.complete(...)
+    3. _ollama_stream()   → async for chunk in brain.stream(...): yield chunk
+    4. /health            → thêm trạng thái brain, đổi version 3.0
+
+Cộng thêm 3 endpoint mới: /brain/status, /telemetry/stats, /telemetry/export
+Và 2 chỗ gọi telemetry.record() (trong /chat và /chat/stream).
+
+Tất cả phần còn lại — _prepare(), vòng lặp tool, chạm trần 6 lượt,
+reset khi gọi tool, memory, skills — KHÔNG SỬA MỘT DÒNG.
+
+So sánh trực tiếp:
+
+    diff app/server.py <(bản gốc của bạn)
+    # 364 dòng → 428 dòng (+64, toàn là docstring + endpoint mới)
+
+
+## 9. ROLLBACK (nếu có gì sai)
+
+Cách 1 — quay lại Ollama thuần, giữ nguyên mọi thứ khác:
+
+    # Trong .env thêm dòng này:
+    BRAIN_LOCAL_ONLY=1
+    # restart
+    systemctl restart crazytop
+
+Bot chạy y như trước khi cài, không cần xoá file.
+
+Cách 2 — quay lại hoàn toàn:
+
+    cd /opt/crazytop
+    tar xzf ~/crazytop-backup-*.tar.gz
+
+Cách 3 — quay lại Ring 0 bản cũ (giữ brain mới):
+
+    cp core/system_prompt.v2.2.backup.txt core/system_prompt.txt
+    systemctl restart crazytop
+
+
+## 10. SỰ CỐ THƯỜNG GẶP
+
+| Triệu chứng | Nguyên nhân | Xử lý |
+|---|---|---|
+| /health ok:false | Cả cloud lẫn Ollama chết | Xem "brain.init_error" trong /health |
+| "chain": [] | Chưa điền key nào | Điền 1 key vào .env, restart |
+| Trả lời chậm 3-5s mỗi câu | Đang thử nhà đầu rồi mới nhảy | Bình thường lần đầu; sau 5-10 câu nó tự xếp lại |
+| Chữ hiện cả cục, không stream | Chưa lên cloud, đang local | Kiểm tra /brain/status có chain không |
+| Thấy "[TOOL:" trong câu trả lời | Model viết thẻ sai định dạng | Gửi mình câu đó; kiểm tra Ring 0 mục 5 |
+| 429 liên tục 1 nhà | Hết quota free | Bình thường — nó tự cooldown 15 phút rồi thử lại |
+| telemetry.jsonl tăng nhanh | Mỗi lượt 1 dòng | CRAZYTOP_TELEMETRY=0 hoặc xoay file log |
+
+
+## 11. CHECKLIST NGHIỆM THU
+
+Đánh dấu khi xong từng mục:
+
+    [ ] Đã tar backup
+    [ ] Đã giải nén đè, không báo lỗi
+    [ ] python3 tests/test_brain.py  → 77/77
+    [ ] python3 tests/test_e2e.py    → 22/22
+    [ ] /health → ok:true, chain có ít nhất 1 nhà
+    [ ] /chat → có answer, có provider
+    [ ] /chat/stream → chữ hiện dần, không đợi cả cục
+    [ ] Xoá 1 key → vẫn trả lời được (giảm cấp OK)
+    [ ] /telemetry/stats → total > 0
+    [ ] Bot nhận tin trên Telegram → trả lời bình thường
+
+Xong 10 mục = chạy được thật, không phải "chắc là chạy".
+
+
+## 12. CÂU HỎI MÌNH CẦN BẠN TRẢ LỜI
+
+Để làm tiếp (chọn cái nào cũng được, hoặc không chọn gì):
+
+1. **Bạn đã có key nhà nào?** → mình ghi .env mẫu đúng nhà đó,
+   và sắp thứ tự chuỗi theo đúng free tier của nó.
+
+2. **Bật hedge song song không?** (nhanh hơn ~40%, tốn gấp đôi quota)
+
+3. **Dịch Ring 0 sang tiếng Anh không?** (tiết kiệm ~30% token prompt)
+
+4. **Nối telemetry vào training/autotrain.py không?**
+   (để có pipeline: chat → gom mẫu → train → eval → promote tự động)
+
+5. **Ưu tiên tiếp theo là gì?** Mình nghiêng: chạy xong checklist mục 11
+   trước, có số đo thật rồi mới tối ưu. Đoán mà tối ưu là tối ưu sai chỗ.
+
+— Hết.

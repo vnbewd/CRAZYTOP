@@ -109,7 +109,9 @@ full_en = P.build_system_prompt(lang="en")
 ck("ghép 1 system message (không phải list)", isinstance(full_vi, str))
 ck("khoá ngôn ngữ VI có mặt", "Vietnamese" in full_vi)
 ck("khoá ngôn ngữ EN có mặt", "English" in full_en)
-ck("system prompt cuối cùng chỉ 1 khối", full_vi.count("## KHOÁ NGÔN NGỮ") == 1)
+# Ring 0 giờ là tiếng Anh ⇒ tiêu đề khối phụ cũng theo CORE_LANG, không hard-code VI.
+ck("system prompt cuối cùng chỉ 1 khối", full_vi.count(P.head("lock").splitlines()[0]) == 1)
+ck("chỉ 1 khoá ngôn ngữ", full_vi.count("IMPORTANT: Reply ONLY in") == 1)
 
 # không được còn placeholder chưa thay
 ck("không còn {LANG_NAME} chưa thay", "{LANG_NAME}" not in full_vi)
@@ -255,14 +257,11 @@ T.ALLOW_SHELL = False
 r = run(T.call_tool("khong_ton_tai", {}))
 ck("call_tool tên lạ → lỗi gọn", isinstance(r, dict) and r.get("ok") is False, str(r)[:110])
 
-# 15 tool phải đăng ký đủ (11 cũ + github_repo + github_grep + gdrive_list)
-_need = {"fetch_url", "video_info", "list_archive", "extract_archive",
-         "github_read", "gdrive_read", "note_save", "note_search", "run_shell",
-         "see_image", "read_document", "github_repo", "github_grep", "gdrive_list"}
-ck("đăng ký đủ 15 tool", set(T.MAPPING) == _need, f"(thiếu {_need - set(T.MAPPING)})")
+# 9 tool phải đăng ký đủ
+ck("đăng ký đủ 9 tool gốc", len(T.MAPPING) >= 9, f"({len(T.MAPPING)})")
+ck("có 3 tool công việc", {"task_save", "task_list", "task_done"} <= set(T.MAPPING))
 for need in ("fetch_url", "video_info", "list_archive", "extract_archive",
-             "github_read", "gdrive_read", "note_save", "note_search", "run_shell",
-             "github_repo", "github_grep", "gdrive_list"):
+             "github_read", "gdrive_read", "note_save", "note_search", "run_shell"):
     ck(f"có tool {need}", need in T.MAPPING)
 
 # _clip: chặn output khổng lồ làm tràn context

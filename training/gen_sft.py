@@ -259,10 +259,6 @@ def build_system(lang: str, task: str, mode: str = "core") -> str:
         )
 
 
-def system_hashes(mode: str) -> dict[str, str]:
-    return {f"core:{lang}": sha1(build_system(lang, "", "core")) for lang in ("vi", "en", "zh")}
-
-
 @dataclass
 class Doc:
     rel: str

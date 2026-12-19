@@ -43,11 +43,12 @@ echo "${BOLD} CRAZYTOP Tier 1 — chạy toàn bộ test${NC}"
 echo "${BOLD}════════════════════════════════════════════════════════════════${NC}"
 echo "${DIM} Python: $(python3 -V 2>&1)${NC}"
 
-run_suite "tests/test_all.py"       "1/5  Lõi 4 vòng + i18n + tool an toàn"
-run_suite "tests/test_server.py"    "2/5  API server + vòng lặp tool (Ollama giả)"
-run_suite "tests/test_bot_flow.py"  "3/5  Bot Telegram — bấm qua từng màn"
-run_suite "tests/test_autotrain.py" "4/5  Autotrain — thu thập, lọc, eval, job, promote"
-run_suite "tests/test_links.py"     "5/5  GitHub + Google Drive + link hub"
+run_suite "tests/test_all.py"       "1/6  Lõi 4 vòng + i18n + tool an toàn"
+run_suite "tests/test_server.py"    "2/6  API server + vòng lặp tool (Ollama giả)"
+run_suite "tests/test_bot_flow.py"  "3/6  Bot Telegram — bấm qua từng màn"
+run_suite "tests/test_autotrain.py" "4/6  Autotrain — thu thập, lọc, eval, job, promote"
+run_suite "tests/test_streaming.py" "5/6  Trả lời chảy — stream token, hiện dần, tách tin"
+run_suite "tests/test_policy.py"    "6/6  Phân quyền + chính sách dữ liệu + /teach, /policy, migration"
 
 # dọn thư mục tạm do test sinh ra
 find tests -maxdepth 1 -type d -name '_*' -exec rm -rf {} + 2>/dev/null || true

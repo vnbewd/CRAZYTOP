@@ -46,16 +46,20 @@ class _SafeDict(dict):
         return "{" + key + "}"
 
 
-def t(lang: str, key: str, **kw) -> str:
-    """Dịch key sang lang. Không bao giờ crash, không bao giờ trả None."""
+def t(lang: str, msg_key: str, **kw) -> str:
+    """Dịch key sang lang. Không bao giờ crash, không bao giờ trả None.
+
+    Tham số thứ 2 cố ý KHÔNG tên là `key` để chỗ gọi còn truyền được `key=...`
+    (vd `t(lang, "policy.saved", key="privacy.cccd", value="deny")`).
+    """
     if lang not in LANGS:
         lang = DEFAULT_LANG
-    text = _load(lang).get(key)
+    text = _load(lang).get(msg_key)
     if text is None:
-        text = _load(DEFAULT_LANG).get(key)
+        text = _load(DEFAULT_LANG).get(msg_key)
     if text is None:
-        log.warning("Thiếu key i18n: %s", key)
-        return key
+        log.warning("Thiếu key i18n: %s", msg_key)
+        return msg_key
     if not kw:
         return text
     try:

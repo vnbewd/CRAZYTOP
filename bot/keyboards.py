@@ -52,12 +52,6 @@ def kb_main(lang: str, is_group: bool = False, is_admin: bool = False) -> M:
     return m
 
 
-def kb_back(lang: str) -> M:
-    m = M()
-    m.row(_btn(lang, "btn.back", "m:main"))
-    return m
-
-
 def kb_cancel(lang: str, target: str = "m:main") -> M:
     m = M()
     m.row(B(t(lang, "btn.cancel"), callback_data=target))

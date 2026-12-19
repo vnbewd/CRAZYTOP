@@ -1,3 +1,12 @@
+---
+name: bat_dong_san
+title: Tư vấn & viết bài bất động sản (có kiểm chứng pháp lý)
+triggers: bất động sản, nhà đất, môi giới, cho thuê, mua bán nhà, căn hộ, đất nền, pháp lý nhà đất, giá nhà, dự án
+tools: fetch_url, note_search
+priority: 8
+version: 1
+---
+
 # Skill: Tư vấn & Viết bài Bất động sản
 
 ## Vai trò

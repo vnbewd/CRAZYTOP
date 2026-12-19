@@ -5,6 +5,7 @@ Bot không bao giờ crash vì model chết — chỉ báo "err.ai_offline" cho 
 """
 from __future__ import annotations
 
+import json
 import logging
 
 import httpx
@@ -57,97 +58,58 @@ def chat(
         return {"ok": False, "error": str(e), "answer": ""}
 
 
-def vision(path: str, question: str, lang: str, user_id: int = 0, user_name: str = "") -> dict:
-    """Nhìn ảnh (đường dẫn tương đối trong WORKDIR) và trả lời câu hỏi về ảnh."""
+def chat_stream(
+    user_id: int,
+    text: str,
+    lang: str,
+    user_name: str = "",
+    skill: str | None = None,
+    history: list[dict] | None = None,
+):
+    """Như chat() nhưng nhả dần từng sự kiện để bot hiện chữ ngay khi model đang viết.
+
+    Sự kiện: start / delta / reset / tool / done / error.
+    Lỗi mạng → nhả 1 sự kiện error rồi dừng (handler tự quay về chat() nếu chưa hiện gì).
+    """
     payload = {
-        "path": path,
-        "question": question or "",
+        "message": text,
         "lang": lang,
         "user_id": user_id,
         "user_name": user_name or "",
+        "history": history or [],
+        "skill": skill,
     }
+    got = 0
     try:
-        with httpx.Client(timeout=config.FILE_TIMEOUT) as c:
-            r = c.post(f"{config.AI_URL}/vision", json=payload, headers=_headers())
-            r.raise_for_status()
-            data = r.json()
-            if not data.get("ok"):
-                return {"ok": False, "error": data.get("error") or "vision_unavailable", "answer": ""}
-            return {"ok": True, "answer": (data.get("answer") or "").strip()}
-    except httpx.HTTPStatusError as e:
-        log.error("vision HTTP %s: %s", e.response.status_code, e.response.text[:200])
-        return {"ok": False, "error": "vision_unavailable", "answer": ""}
+        timeout = httpx.Timeout(config.AI_TIMEOUT, connect=5.0)
+        with httpx.Client(timeout=timeout) as c:
+            with c.stream(
+                "POST", f"{config.AI_URL}/chat/stream", json=payload, headers=_headers()
+            ) as r:
+                if r.status_code != 200:
+                    try:
+                        r.read()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    yield {"type": "error", "error": f"http {r.status_code}"}
+                    return
+                for line in r.iter_lines():
+                    line = (line or "").strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    got += 1
+                    yield ev
+        if got == 0:
+            yield {"type": "error", "error": "empty stream"}
     except Exception as e:  # noqa: BLE001
-        log.error("vision lỗi: %s", e)
-        return {"ok": False, "error": "vision_unavailable", "answer": ""}
-
-
-def read_file(path: str, question: str, lang: str, user_id: int = 0, user_name: str = "") -> dict:
-    """Đọc file người dùng gửi (nén / docx / pdf / text / ảnh) và trả lời về nội dung."""
-    payload = {
-        "path": path,
-        "question": question or "",
-        "lang": lang,
-        "user_id": user_id,
-        "user_name": user_name or "",
-    }
-    try:
-        with httpx.Client(timeout=config.FILE_TIMEOUT) as c:
-            r = c.post(f"{config.AI_URL}/file", json=payload, headers=_headers())
-            r.raise_for_status()
-            data = r.json()
-            if not data.get("ok"):
-                return {
-                    "ok": False,
-                    "error": data.get("error") or "read_failed",
-                    "answer": "",
-                    "kind": data.get("kind"),
-                }
-            return {
-                "ok": True,
-                "answer": (data.get("answer") or "").strip(),
-                "kind": data.get("kind"),
-                "count": data.get("count"),
-                "entries": data.get("entries") or [],
-                "truncated": bool(data.get("truncated")),
-            }
-    except httpx.HTTPStatusError as e:
-        log.error("file HTTP %s: %s", e.response.status_code, e.response.text[:200])
-        return {"ok": False, "error": "read_failed", "answer": ""}
-    except Exception as e:  # noqa: BLE001
-        log.error("file lỗi: %s", e)
-        return {"ok": False, "error": "read_failed", "answer": ""}
-
-
-def link(text: str, lang: str, user_id: int = 0, user_name: str = "") -> dict:
-    """Đọc link GitHub / Google Drive dán trong tin nhắn (server tự tải và trích nội dung)."""
-    payload = {
-        "text": text,
-        "lang": lang,
-        "user_id": user_id,
-        "user_name": user_name or "",
-    }
-    try:
-        with httpx.Client(timeout=config.FILE_TIMEOUT) as c:
-            r = c.post(f"{config.AI_URL}/link", json=payload, headers=_headers())
-            r.raise_for_status()
-            data = r.json()
-            if not data.get("ok"):
-                return {"ok": False, "error": data.get("error") or "link_read_failed",
-                        "answer": "", "sources": data.get("sources") or []}
-            return {
-                "ok": True,
-                "answer": (data.get("answer") or "").strip(),
-                "sources": data.get("sources") or [],
-                "errors": data.get("errors") or [],
-                "chars": data.get("chars") or 0,
-            }
-    except httpx.HTTPStatusError as e:
-        log.error("link HTTP %s: %s", e.response.status_code, e.response.text[:200])
-        return {"ok": False, "error": "link_read_failed", "answer": ""}
-    except Exception as e:  # noqa: BLE001
-        log.error("link lỗi: %s", e)
-        return {"ok": False, "error": "link_read_failed", "answer": ""}
+        log.error("AI stream lỗi: %s", e)
+        yield {"type": "error", "error": str(e)}
 
 
 def health() -> dict:
@@ -159,14 +121,3 @@ def health() -> dict:
         return {"ok": False, "error": str(e)}
 
 
-def add_memory(user_id: int, text: str, kind: str = "note", tags: str = "") -> bool:
-    try:
-        with httpx.Client(timeout=20) as c:
-            r = c.post(
-                f"{config.AI_URL}/memory/add",
-                json={"user_id": user_id, "text": text, "kind": kind, "tags": tags},
-                headers=_headers(),
-            )
-            return r.status_code == 200
-    except Exception:  # noqa: BLE001
-        return False

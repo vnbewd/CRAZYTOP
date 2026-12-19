@@ -1,7 +1,7 @@
 ---
 name: match_recap
 title: Kịch bản recap trận đấu (diễn biến + số liệu, chống sai tỉ số)
-triggers: recap, diễn biến, tỉ số, highlight trận, tóm tắt trận, bàn thắng, trận đấu, kết quả
+triggers: recap, diễn biến, highlight trận, tóm tắt trận, trận đấu, kết quả
 tools: video_info, fetch_url
 priority: 13
 version: 1

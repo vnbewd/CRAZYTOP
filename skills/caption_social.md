@@ -1,7 +1,7 @@
 ---
 name: caption_social
 title: Caption + hashtag đa nền tảng (FB / TikTok / YouTube)
-triggers: caption, hashtag, mô tả, seo, tiêu đề, đăng bài, facebook, tiktok, youtube, mô tả kênh
+triggers: caption, hashtag, mô tả, đăng bài, facebook, tiktok, youtube, mô tả kênh
 tools: note_search
 priority: 9
 version: 1

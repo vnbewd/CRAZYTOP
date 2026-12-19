@@ -72,8 +72,9 @@ TRAIN_FILE = DATASET_DIR / "train.jsonl"
 VAL_FILE = DATASET_DIR / "val.jsonl"
 REPORT_FILE = DATASET_DIR / "report.json"
 STATE_FILE = STATE_DIR / "state.json"
-DB_DEFAULT = Path(os.getenv("AUTOTRAIN_DB", str(ROOT / "data" / "bot.sqlite3")))
-ENV_FILE = Path(os.getenv("AUTOTRAIN_ENV", str(ROOT / ".env")))
+# Dòng rỗng trong .env = chưa đặt → dùng mặc định (tránh Path("") = ".")
+DB_DEFAULT = Path(os.getenv("AUTOTRAIN_DB") or str(ROOT / "data" / "bot.sqlite3"))
+ENV_FILE = Path(os.getenv("AUTOTRAIN_ENV") or str(ROOT / ".env"))
 CORE_FILE = ROOT / "core" / "system_prompt.txt"
 
 TZ = ZoneInfo("Asia/Ho_Chi_Minh") if ZoneInfo else timezone.utc
@@ -1206,6 +1207,72 @@ def has_cuda() -> bool:
         return False
 
 
+def auto_eval_after_train(job: Path, args: argparse.Namespace) -> dict:
+    """Eval tự động ngay sau khi train xong — mục "eval tự động sau mỗi lần train".
+
+    Nguyên tắc: KHÔNG BAO GIỜ làm chết luồng train. Thiếu API / thiếu bộ đề /
+    mạng lỗi ⇒ ghi lý do vào bản ghi rồi đi tiếp, train vẫn tính là thành công.
+
+    Khác `promote`: promote = đổi model đang chạy (có rollback). Hàm này chỉ đo
+    model vừa train, lưu điểm, so với baseline và báo admin nếu tụt — để biết
+    ngay lần train này tốt lên hay tệ đi mà không phải nhớ chạy tay.
+    """
+    job = Path(job)
+    ggufs = sorted(job.glob("out/**/*.gguf"), key=lambda q: q.stat().st_mtime, reverse=True)
+    ggufs += sorted(job.glob("*.gguf"), key=lambda q: q.stat().st_mtime, reverse=True)
+    model = args.model or (ggufs[0].stem if ggufs else None)
+    rec: dict[str, Any] = {
+        "at": now(),
+        "job": str(job),
+        "gguf": str(ggufs[0]) if ggufs else None,
+        "model": model,
+    }
+
+    try:
+        items = load_golden()
+    except SystemExit as exc:
+        rec.update(eval="skipped", reason=str(exc))
+        return rec
+
+    if not wait_health(args.api, timeout=args.health_timeout):
+        rec.update(
+            eval="skipped",
+            reason=f"API {args.api} không phản hồi /health — bật server rồi chạy "
+                   f"`autotrain.py eval --model {model or '<model>'}` để chấm điểm.",
+        )
+        return rec
+
+    res = run_eval(
+        items, "api", model, args.api,
+        args.token or os.getenv("CRAZYTOP_TOKEN", ""),
+        args.timeout, "good",
+    )
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    write_json(STATE_DIR / f"eval-{stamp()}.json", res)
+    write_json(STATE_DIR / "eval-latest.json", res)
+
+    st = load_state()
+    baseline = st.get("baseline_score")
+    delta = None if baseline is None else round(res["score"] - baseline, 1)
+    st["last_eval"] = {k: res[k] for k in ("at", "driver", "model", "score", "n", "by_task")}
+    if baseline is None:
+        # lần eval đầu tiên sau train ⇒ coi như mốc so sánh cho các lần sau
+        st["baseline_score"] = res["score"]
+        st["baseline"] = {"at": now(), "model": model, "score": res["score"]}
+    st["history"].append({"cmd": "train-eval", "at": now(), "score": res["score"], "model": model})
+    save_state(st)
+
+    rec.update(eval="done", score=res["score"], baseline=baseline, delta=delta, n=res["n"])
+    if args.notify and delta is not None and delta < -args.threshold:
+        msg = (
+            "⚠️ <b>CRAZYTOP: train xong nhưng eval TỤT</b>\n"
+            f"model {model} · điểm {res['score']} (baseline {baseline}, {delta:+})\n"
+            "Model đang chạy KHÔNG bị đổi. Xem chi tiết: autotrain.py status"
+        )
+        notify(args.admin_id, msg)
+    return rec
+
+
 def cmd_train(args: argparse.Namespace) -> int:
     job = Path(args.job) if args.job else None
     if job is None:
@@ -1227,7 +1294,19 @@ def cmd_train(args: argparse.Namespace) -> int:
     cmd = [sys.executable, str(job / "train_gpu.py"), "--data", str(job / "train.jsonl"),
            "--val", str(job / "val.jsonl"), "--out", str(job / "out")]
     print("TRAIN chạy:", " ".join(cmd))
-    return subprocess.call(cmd)
+    code = subprocess.call(cmd)
+    if code == 0 and not args.no_eval:
+        rec = auto_eval_after_train(job, args)
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        write_json(STATE_DIR / f"train-eval-{stamp()}.json", rec)
+        if rec.get("eval") == "done":
+            print(
+                f"EVAL tự động sau train · {rec['model']} · {rec['score']} điểm "
+                f"(baseline {rec['baseline']}, delta {rec['delta']}) · {rec['n']} mẫu"
+            )
+        else:
+            print(f"EVAL tự động sau train: bỏ qua — {rec.get('reason', '')}")
+    return code
 
 
 # ------------------------------------------------------------------ PROMOTE
@@ -1690,8 +1769,17 @@ def build_parser() -> argparse.ArgumentParser:
     j.add_argument("--zip", action="store_true")
     j.set_defaults(func=cmd_job)
 
-    t = sub.add_parser("train", help="chạy train (chỉ khi máy có GPU)")
+    t = sub.add_parser("train", help="chạy train (chỉ khi máy có GPU); xong tự eval")
     t.add_argument("--job", default="")
+    t.add_argument("--model", default="", help="tên model để eval sau train (mặc định: tên file .gguf)")
+    t.add_argument("--api", default=os.getenv("AI_URL", "http://127.0.0.1:8100"))
+    t.add_argument("--token", default="")
+    t.add_argument("--timeout", type=float, default=120.0)
+    t.add_argument("--health-timeout", type=float, default=30.0)
+    t.add_argument("--threshold", type=float, default=3.0)
+    t.add_argument("--no-eval", action="store_true", help="train xong KHÔNG tự chấm điểm")
+    t.add_argument("--notify", action="store_true", help="báo admin khi eval tụt")
+    t.add_argument("--admin-id", type=int, default=0)
     t.set_defaults(func=cmd_train)
 
     pr = sub.add_parser("promote", help="đưa model mới lên, có eval + rollback")

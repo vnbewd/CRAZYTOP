@@ -15,8 +15,8 @@ trafilatura==2.0.0
 yt-dlp>=2025.1.1
 
 # --- Tool layer: GitHub / Drive ---
-# Không cần thư viện Google: app/gdrive.py gọi REST trực tiếp bằng httpx
-# (nhẹ hơn ~40MB, không lo lệch phiên bản google-api-core).
+google-api-python-client==2.160.0
+google-auth==2.37.0
 
 # --- Tool layer: giải nén RAR / ZIP / 7z ---
 py7zr==0.22.0
@@ -24,9 +24,6 @@ rarfile==4.2
 # rarfile cần binary unrar/unar trên hệ thống:
 #   Ubuntu/Debian: sudo apt install unrar-free p7zip-full
 #   (không có unrar thì ZIP/7z vẫn chạy, chỉ RAR là lỗi)
-
-# --- Đọc PDF (tuỳ chọn: không cài thì tự dùng `pdftotext` của hệ thống) ---
-pypdf>=5.1
 
 # --- Tuỳ chọn: train LoRA (KHÔNG cần cho Tier 1, chỉ bật khi làm Tầng 2) ---
 # Đừng cài vào venv production — nặng ~4GB và đụng phiên bản torch.

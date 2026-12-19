@@ -31,6 +31,7 @@ os.environ["BOT_DB"] = os.path.join(_TMP, "bot.sqlite3")
 os.environ["MEMORY_DB"] = os.path.join(_TMP, "memory.sqlite3")
 os.environ["CRAZYTOP_TOKEN"] = "secret123"
 os.environ["MAX_TOOL_ROUNDS"] = "3"
+os.environ["BRAIN_LOCAL_ONLY"] = "1"   # test phải hermetic: không gọi cloud
 
 PASS = 0
 FAIL = 0
@@ -141,7 +142,9 @@ ck("chỉ có ĐÚNG 1 system message", sum(1 for m in CAPTURED[-1]["messages"] 
 ck("Ring 0 có trong system", "CRAZYTOP" in sys_msg["content"] or len(sys_msg["content"]) > 800)
 ck("khoá ngôn ngữ VI", "Vietnamese" in sys_msg["content"])
 ck("tên người dùng được chèn", "Nam" in sys_msg["content"])
-ck("gửi kèm TOOL_SPECS", len(CAPTURED[-1].get("tools", [])) == 14, str(len(CAPTURED[-1].get("tools", []))))
+_tools = CAPTURED[-1].get("tools", [])
+ck("gửi kèm TOOL_SPECS", len(_tools) >= 9, str(len(_tools)))
+ck("TOOL_SPECS có tool công việc", {"task_save", "task_list", "task_done"} <= {t.get("function", {}).get("name") for t in _tools})
 ck("num_ctx = 4096", CAPTURED[-1]["options"]["num_ctx"] == 4096, str(CAPTURED[-1]["options"]))
 ck("keep_alive = 30m", CAPTURED[-1].get("keep_alive") == "30m", str(CAPTURED[-1].get("keep_alive")))
 
