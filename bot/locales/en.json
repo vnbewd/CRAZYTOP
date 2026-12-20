@@ -148,5 +148,14 @@
   "policy.usage": "View: /policy\nChange: /policy privacy.cccd deny\nReset: /policy reset privacy.cccd",
   "policy.saved": "Set {key} = {value} ✅ (effective immediately)",
   "policy.bad": "Cannot set: {error}",
-  "policy.reset_done": "Reset {key} → default {value}"
+  "policy.reset_done": "Reset {key} → default {value}",
+  "export.working": "Writing the content and exporting a .txt, one moment…",
+  "export.sent": "📄 Here is the .txt file — the full content is inside.",
+  "export.empty": "I could not produce any content to export. Tell me what the file should contain.",
+  "export.usage": "Try: “export a txt file with a poem about mom”, or reply to a message with /txt.",
+  "timer.set": "⏰ Set for {when} — I will remind you: {text}",
+  "timer.list_head": "⏰ Pending reminders:",
+  "timer.none": "Nothing pending. Try: “remind me at 20:30 meeting with client”.",
+  "timer.cancelled": "Cancelled {n} reminder(s).",
+  "timer.bad_time": "I did not get that time. Example: “remind me at 20:30 …”, “remind me in 30 minutes …”."
 }

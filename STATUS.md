@@ -1,8 +1,25 @@
 # STATUS — CRAZYTOP
 
-- **Phiên bản hiện tại:** v3.1 (patch trực tiếp lên v3.0)
+- **Phiên bản hiện tại:** v3.3.1 (always-on + vá xuất file .txt)
 - **Cập nhật lần cuối:** 2026-12-19
-- **Bộ test:** `bash tests/run_all.sh` → 6 bộ, **572 mục**, tất cả qua.
+- **Bộ test:** `bash tests/run_all.sh` → 8 bộ, **675 mục**, tất cả qua.
+
+## Đã làm trong v3.3.1 (20/12/2026) — always-on
+
+1. **Agent luôn bật** (theo mô hình "always-on agents"): bảng `timers` / `events` / `outbox`
+   bền trong SQLite, `app/cycle.py` một nhịp = nhặt việc + chạy + xếp tin + retry,
+   `app/worker.py` vòng nền có nhịp tim, `GET /agent/stats` cho biết sống/chết.
+2. **API mới**: `/agent/timers` (POST/GET), `/agent/events` (dedupe_key), `/agent/outbox`
+   (POST/GET + `/{id}/sent` + `/{id}/failed`), `/cycle/run` chạy tay.
+3. **Bot**: `/nhac <việc> sau N phút|giờ` · `/hen` · `/huyhen`; outbox gửi được cả **file**.
+4. **Vá lỗi thật — xuất .txt ra lời người dùng**: `_ask_export_content` gọi não `mode=export`
+   (3 prompt × 2 mức), cắt phần chép lại yêu cầu, giữ phần nội dung; `export_text(question, content)`
+   không còn so nội dung với chính nó nên **không cắt mất đoạn cuối**; route `/export/text`
+   truyền `request` riêng thay vì truyền `text` hai lần.
+5. **3.3.1**: hiểu `5p`/`30p`/`2h`/`1 tiếng`; `run_all.sh` tự dùng `.venv/bin/python`;
+   version 3.3.1 ở `bot/__init__.py`, `/health`, `/agent/stats`.
+6. **Test mới**: `tests/test_alwayson.py` — 71 mục, gồm bật worker thật rồi chờ nó tự chạy
+   việc hẹn giờ, và bài "không cắt mất phần cuối" của file .txt.
 
 ## Đã làm trong v3.1
 

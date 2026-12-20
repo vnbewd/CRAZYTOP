@@ -67,6 +67,12 @@ def main() -> None:
     bot = TeleBot(config.BOT_TOKEN, threaded=True, num_threads=4)
     handlers.register(bot)
 
+    # Vòng gửi nền: não xếp tin vào outbox (hẹn giờ / sự kiện), bot nhặt và gửi.
+    # Chạy song song với polling nên bot trả lời người dùng không bị chặn.
+    from . import outbox
+
+    outbox.start(bot)
+
     from telebot.types import BotCommand
 
     try:
@@ -80,6 +86,10 @@ def main() -> None:
                 BotCommand("teach", "Dạy bot thông tin một người"),
                 BotCommand("who", "Tra hồ sơ đã dạy"),
                 BotCommand("policy", "Chính sách dữ liệu (chủ bot)"),
+                BotCommand("txt", "Xuất nội dung ra file .txt"),
+                BotCommand("nhac", "Đặt nhắc việc (nhac 20h30 hop)"),
+                BotCommand("hen", "Xem việc đang hẹn giờ"),
+                BotCommand("huyhen", "Huỷ việc hẹn giờ"),
             ]
         )
     except ApiTelegramException as e:

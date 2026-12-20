@@ -22,6 +22,7 @@ from __future__ import annotations
 import io
 import logging
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -31,10 +32,18 @@ import zipfile
 from collections import defaultdict, deque
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+# Bộ dọn văn bản dùng chung với não: bóc ``` / "Dưới đây là…" / câu xin lỗi.
+# Không import app.brain để bot vẫn chạy khi model chết.
+from app import exporter as textx  # noqa: E402
+
 from telebot import TeleBot
 from telebot.types import CallbackQuery, Message
 
-from . import ai, config, keyboards as kbd, live, repo, teach
+from . import agent_api, ai, config, intent, keyboards as kbd, live, repo, teach
 from .i18n import detect, lang_name, t
 
 log = logging.getLogger(__name__)
@@ -283,6 +292,172 @@ def _send_txt_file(
                 out_path.unlink()
         except Exception:  # noqa: BLE001
             pass
+
+
+# ------------------------------------------------------- XUẤT FILE .txt (v3.3)
+
+def _charge_turn(bot: TeleBot, m: Message, lang: str) -> bool:
+    """Trừ điểm + chống spam cho một lượt có gọi não (xuất file / hẹn giờ)."""
+    uid = m.from_user.id
+    if not rate_ok(uid):
+        bot.reply_to(m, t(lang, "toast.too_fast"))
+        return False
+    if not repo.spend(uid, config.COST_PER_MESSAGE):
+        bot.reply_to(m, t(lang, "toast.not_enough_points"))
+        return False
+    repo.bump_msg_count(uid)
+    return True
+
+
+def _ask_export_content(uid: int, chat_id: int, lang: str, req: str, user_name: str = "") -> str:
+    """Gọi não ở chế độ export để lấy ĐÚNG nội dung tài liệu (không phải lời đáp).
+
+    Hai lỗi phải chặn ở đây (người dùng phàn nàn trực tiếp):
+      1. model xin lỗi/từ chối → thử prompt khác;
+      2. model CHÉP LẠI câu người dùng ("xuất file txt nội dung bạn muốn viết")
+         → không phải tài liệu, thử prompt chủ đề rõ hơn, cùng lắm thì bỏ dòng chép.
+    """
+    topic = (req or "").strip()
+    if topic == intent.FREE_TOPIC:  # "nội dung bạn muốn viết" → bot tự chọn
+        topic = ""
+    strict = (
+        "CHỈ viết nội dung tài liệu. Không chào, không xin lỗi, không hỏi lại, "
+        "không nhắc lại yêu cầu, không markdown. Dòng đầu là nội dung."
+    )
+    echo_body = ""
+    for prompt in textx.build_prompts(topic, lang)[:3]:
+        for ctx in ("", strict):
+            res = ai.chat(
+                user_id=uid,
+                text=prompt,
+                lang=lang,
+                user_name=user_name,
+                history=[],
+                mode="export",
+                context=ctx,
+                chat_id=chat_id,
+            )
+            if not res.get("ok"):
+                continue
+            body = textx.clean_text(res.get("answer") or "")
+            if not body or textx.looks_like_refusal(body):
+                continue
+            if topic and textx.looks_like_echo(topic, body):
+                echo_body = echo_body or body
+                continue
+            if len(body) >= 20:
+                return body
+    # mọi lần đều chép lại yêu cầu → bỏ phần chép, giữ phần nội dung thật (nếu có)
+    if topic and echo_body:
+        stripped = textx.strip_echo_head(topic, echo_body)
+        if stripped and not textx.looks_like_refusal(stripped) and len(stripped) >= 20:
+            return stripped
+    return ""
+
+
+def _export_flow(
+    bot: TeleBot,
+    m: Message,
+    lang: str,
+    grp: bool,
+    req: str = "",
+    raw: str | None = None,
+    *,
+    charged: bool = False,
+) -> None:
+    """Xuất .txt đúng thứ người dùng muốn.
+
+    - `raw` có sẵn (reply vào 1 tin) → xuất nguyên văn tin đó.
+    - `req` = chủ đề ("bài thơ về mẹ") → nhờ não VIẾT nội dung rồi xuất.
+    - `req` = "" → lấy câu trả lời gần nhất; nếu câu đó là câu hỏi/xin lỗi thì
+      sinh lại từ câu hỏi trước đó của người dùng.
+    """
+    uid = m.from_user.id
+    chat_id = m.chat.id
+    hist = repo.history(uid, limit=10) if not grp else []
+
+    if raw is None and not req:
+        last_a, last_q = "", ""
+        for item in reversed(hist):
+            role = item.get("role")
+            content = (item.get("content") or "").strip()
+            if not content:
+                continue
+            if role == "assistant" and not last_a:
+                last_a = content
+            elif role == "user" and not last_q:
+                last_q = content
+            if last_a and last_q:
+                break
+        cleaned_last = textx.clean_text(last_a) if last_a else ""
+        if cleaned_last and len(cleaned_last) >= 60 and not textx.looks_like_refusal(cleaned_last):
+            raw = last_a
+        elif last_q:
+            req = last_q
+        elif last_a:
+            raw = last_a
+
+    if raw is None and req:
+        if not charged and not _charge_turn(bot, m, lang):
+            return
+        try:
+            bot.send_chat_action(chat_id, "typing")
+        except Exception:  # noqa: BLE001
+            pass
+        req = (req or "").strip()
+        content = _ask_export_content(
+            uid, chat_id, lang, req, user_name=m.from_user.first_name or ""
+        )
+        if not content:
+            bot.reply_to(m, t(lang, "export.empty"))
+            return
+        raw = content
+
+    if raw is None:
+        bot.reply_to(m, t(lang, "export.usage"))
+        return
+
+    content = textx.clean_text(raw)
+    if not content:
+        bot.reply_to(m, t(lang, "export.empty"))
+        return
+
+    name = textx.filename_from_request(req or (m.text or ""), fallback="tai-lieu")
+    try:
+        _send_txt_file(
+            bot=bot,
+            chat_id=chat_id,
+            filename=f"{name}.txt",
+            content=content if content.endswith("\n") else content + "\n",
+            caption=t(lang, "export.sent"),
+            reply_to_id=m.message_id,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.exception("export file loi: %s", e)
+        bot.reply_to(m, t(lang, "err.generic"))
+        return
+
+    try:
+        repo.add_message(uid, "user", (m.text or req or "xuất file .txt")[:300])
+        repo.add_message(uid, "assistant", f"[đã xuất file {name}.txt · {len(content)} ký tự]")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# ------------------------------------------------------- HẸN GIỜ / NHẮC VIỆC
+
+def _timer_flow(bot: TeleBot, m: Message, lang: str, req: dict) -> None:
+    uid = m.from_user.id
+    res = agent_api.set_timer(
+        uid, m.chat.id, req["when"], req["text"], kind="remind", lang=lang
+    )
+    if res.get("ok"):
+        bot.reply_to(
+            m,
+            t(lang, "timer.set", when=res.get("run_at_text") or req["when"], text=req["text"]),
+        )
+    else:
+        bot.reply_to(m, t(lang, "timer.bad_time"))
 
 
 def safe_edit(bot: TeleBot, call: CallbackQuery, text: str, markup=None) -> None:
@@ -661,8 +836,9 @@ def register(bot: TeleBot) -> None:
         grp = m.chat.type in ("group", "supergroup")
         bot.send_message(m.chat.id, t(ctx_lang(m.chat.id, uid, grp), "toast.cancelled"))
 
-    @bot.message_handler(commands=["export_txt"])
+    @bot.message_handler(commands=["export_txt", "txt"])
     def cmd_export_txt(m: Message) -> None:
+        """Xuất .txt: reply 1 tin = xuất nguyên văn; kèm chữ = nhờ não VIẾT nội dung đó."""
         uid = m.from_user.id
         repo.ensure_user(uid, m.from_user.username or "", m.from_user.first_name or "")
         grp = m.chat.type in ("group", "supergroup")
@@ -671,36 +847,57 @@ def register(bot: TeleBot) -> None:
         parts = (m.text or "").split(maxsplit=1)
         payload = parts[1].strip() if len(parts) > 1 else ""
 
-        if not payload and m.reply_to_message:
-            payload = (m.reply_to_message.text or m.reply_to_message.caption or "").strip()
+        raw = None
+        replied = m.reply_to_message
+        if replied is not None and (replied.text or replied.caption or "").strip():
+            raw = (replied.text or replied.caption or "").strip()
 
-        if not payload:
-            hist = repo.history(uid, limit=6) if not grp else []
-            for item in reversed(hist):
-                if item.get("role") == "assistant" and (item.get("content") or "").strip():
-                    payload = item["content"].strip()
-                    break
+        req = "" if raw else payload
+        if not raw and not req:
+            req = intent.export_request(m.text or "") or ""
 
-        if not payload:
-            bot.reply_to(
-                m,
-                "Dùng: `/export_txt <nội dung>` hoặc reply vào tin nhắn cần xuất `.txt`.",
-                parse_mode="Markdown",
-            )
+        _export_flow(bot, m, lang, grp, req=req, raw=raw)
+
+    @bot.message_handler(commands=["nhac", "remind"])
+    def cmd_remind(m: Message) -> None:
+        """Đặt nhắc việc: /nhac 20h30 họp với khách · /nhac sau 30 phút uống thuốc."""
+        uid = m.from_user.id
+        repo.ensure_user(uid, m.from_user.username or "", m.from_user.first_name or "")
+        grp = m.chat.type in ("group", "supergroup")
+        lang = ctx_lang(m.chat.id, uid, grp)
+        req = intent.timer_request(m.text or "")
+        if not req:
+            bot.reply_to(m, t(lang, "timer.bad_time"))
             return
+        if not _charge_turn(bot, m, lang):
+            return
+        _timer_flow(bot, m, lang, req)
 
-        try:
-            _send_txt_file(
-                bot=bot,
-                chat_id=m.chat.id,
-                filename=f"crazytop_user_{uid}.txt",
-                content=payload + "\n",
-                caption="📄 File .txt đã xuất",
-                reply_to_id=m.message_id,
-            )
-        except Exception as e:  # noqa: BLE001
-            log.exception("export_txt loi: %s", e)
-            bot.reply_to(m, t(lang, "err.generic"))
+    @bot.message_handler(commands=["hen", "nhac_list"])
+    def cmd_timers(m: Message) -> None:
+        uid = m.from_user.id
+        repo.ensure_user(uid, m.from_user.username or "", m.from_user.first_name or "")
+        grp = m.chat.type in ("group", "supergroup")
+        lang = ctx_lang(m.chat.id, uid, grp)
+        rows = agent_api.list_timers(uid)
+        if not rows:
+            bot.reply_to(m, t(lang, "timer.none"))
+            return
+        lines = [t(lang, "timer.list_head")]
+        for r in rows[:15]:
+            lines.append(f"#{r.get('id')} · {r.get('run_at_text') or r.get('run_at')} · {r.get('payload')}")
+        bot.reply_to(m, "\n".join(lines))
+
+    @bot.message_handler(commands=["huyhen", "cancel_timers"])
+    def cmd_cancel_timers(m: Message) -> None:
+        uid = m.from_user.id
+        repo.ensure_user(uid, m.from_user.username or "", m.from_user.first_name or "")
+        grp = m.chat.type in ("group", "supergroup")
+        lang = ctx_lang(m.chat.id, uid, grp)
+        parts = (m.text or "").split(maxsplit=1)
+        which = parts[1].strip() if len(parts) > 1 else "all"
+        res = agent_api.cancel_timers(uid, which)
+        bot.reply_to(m, t(lang, "timer.cancelled", n=res.get("cancelled", 0)))
 
     @bot.message_handler(commands=["export_nap"])
     def cmd_export_nap(m: Message) -> None:
@@ -1129,6 +1326,21 @@ def register(bot: TeleBot) -> None:
         if grp and not _mentioned(m):
             return
 
+        # 1) "viết bài X rồi xuất file .txt" → viết nội dung rồi GỬI FILE,
+        #    không trả lời suông và không xuất lại lời người dùng (lỗi bản 3.2).
+        exp_req = intent.export_request(m.text or "")
+        if exp_req is not None:
+            if _charge_turn(bot, m, lang):
+                _export_flow(bot, m, lang, grp, req=exp_req, charged=True)
+            return
+
+        # 2) "nhắc mình 20h30 họp" → đặt hẹn giờ luôn, khỏi để model 3b đoán giờ.
+        treq = intent.timer_request(m.text or "")
+        if treq is not None:
+            if _charge_turn(bot, m, lang):
+                _timer_flow(bot, m, lang, treq)
+            return
+
         _answer_with_ai(bot, m, lang, grp)
 
     log.info("handlers registered")
@@ -1255,6 +1467,7 @@ def _stream_answer(bot: TeleBot, m: Message, lang: str, text: str, hist, skill: 
             user_name=m.from_user.first_name or "",
             skill=skill,
             history=hist,
+            chat_id=m.chat.id,
         )
         try:
             for ev in flow:
@@ -1288,6 +1501,7 @@ def _stream_answer(bot: TeleBot, m: Message, lang: str, text: str, hist, skill: 
             user_name=m.from_user.first_name or "",
             skill=skill,
             history=hist,
+            chat_id=m.chat.id,
         )
         if not res.get("ok"):
             _say_error(bot, m, lang, painter, "err.ai_offline")

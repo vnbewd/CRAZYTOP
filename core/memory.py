@@ -32,6 +32,9 @@ DEDUPE_RATIO = float(os.getenv("MEMORY_DEDUPE_RATIO", "0.92"))
 
 # user_id của lượt đang xử lý — server set trước khi gọi tool note_save/note_search
 current_user: contextvars.ContextVar[int] = contextvars.ContextVar("current_user", default=0)
+# chat_id + ngôn ngữ của lượt đang xử lý — để tool hẹn giờ biết trả lời vào đâu, bằng tiếng nào
+current_chat: contextvars.ContextVar[int] = contextvars.ContextVar("current_chat", default=0)
+current_lang: contextvars.ContextVar[str] = contextvars.ContextVar("current_lang", default="vi")
 
 _lock = threading.Lock()
 _con: sqlite3.Connection | None = None

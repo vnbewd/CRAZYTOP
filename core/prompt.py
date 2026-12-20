@@ -116,11 +116,15 @@ def build_system_prompt(
     memory_block: str = "",
     user_name: str = "",
     work_block: str = "",
+    extra_block: str = "",
 ) -> str:
     """Ghép 1 system message duy nhất. Không trả về list, tránh lỗi template.
 
     work_block: khối "VIỆC ĐANG DỞ / OPEN TASKS" — đặt TRƯỚC bộ nhớ vì §11 coi nó
     là việc của chính mình đang làm dở, ưu tiên cao hơn ghi chú rời.
+    extra_block: khối hướng dẫn chèn CUỐI (sau khoá ngôn ngữ) — dùng cho chế độ
+    xuất file / run tự động. Đặt cuối vì nó là mệnh lệnh cho ĐÚNG lượt này, phải
+    nằm sát câu người dùng nhất để model nhỏ không bỏ qua.
     """
     lang = lang if lang in LANG_NAME else "vi"
     parts = [core_prompt().replace("{LANG_NAME}", LANG_NAME[lang])]
@@ -150,4 +154,8 @@ def build_system_prompt(
         parts.append(head("memory") + memory_block[:MAX_MEMORY_CHARS])
 
     parts.append(head("lock").format(lang=LANG_NAME[lang]))
+
+    if extra_block.strip():
+        parts.append(extra_block.strip())
+
     return "\n\n".join(parts)

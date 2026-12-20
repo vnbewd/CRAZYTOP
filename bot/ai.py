@@ -29,14 +29,20 @@ def chat(
     user_name: str = "",
     skill: str | None = None,
     history: list[dict] | None = None,
+    mode: str = "chat",
+    context: str = "",
+    chat_id: int = 0,
 ) -> dict:
     payload = {
         "message": text,
         "lang": lang,
         "user_id": user_id,
+        "chat_id": chat_id,
         "user_name": user_name or "",
         "history": history or [],
         "skill": skill,
+        "mode": mode,
+        "context": context or "",
     }
     try:
         with httpx.Client(timeout=config.AI_TIMEOUT) as c:
@@ -65,6 +71,7 @@ def chat_stream(
     user_name: str = "",
     skill: str | None = None,
     history: list[dict] | None = None,
+    chat_id: int = 0,
 ):
     """Như chat() nhưng nhả dần từng sự kiện để bot hiện chữ ngay khi model đang viết.
 
@@ -75,6 +82,7 @@ def chat_stream(
         "message": text,
         "lang": lang,
         "user_id": user_id,
+        "chat_id": chat_id,
         "user_name": user_name or "",
         "history": history or [],
         "skill": skill,

@@ -148,5 +148,14 @@
   "policy.usage": "查看：/policy\n修改：/policy privacy.cccd deny\n恢复：/policy reset privacy.cccd",
   "policy.saved": "已设置 {key} = {value} ✅（立即生效）",
   "policy.bad": "设置失败：{error}",
-  "policy.reset_done": "已恢复 {key} → 默认 {value}"
+  "policy.reset_done": "已恢复 {key} → 默认 {value}",
+  "export.working": "正在写内容并导出 .txt，稍等…",
+  "export.sent": "📄 这是 .txt 文件，打开就是完整内容。",
+  "export.empty": "还没生成可导出的内容。请说明文件要写什么。",
+  "export.usage": "例如：“导出一个txt文件，写一首关于妈妈的诗”，或回复某条消息发送 /txt。",
+  "timer.set": "⏰ 已定 {when} 提醒你：{text}",
+  "timer.list_head": "⏰ 待办提醒：",
+  "timer.none": "没有待办。可以说：“20点30分提醒我见客户”。",
+  "timer.cancelled": "已取消 {n} 个提醒。",
+  "timer.bad_time": "没听懂这个时间。例如：“20点30分提醒我…”“30分钟后提醒我…”。"
 }

@@ -1,4 +1,4 @@
-"""CRAZYTOP Tier 1 v2.1 — API server + vòng lặp tool + 4 vòng kiến trúc.
+"""CRAZYTOP Tier 1 v3.3 — API server + vòng lặp tool + 4 vòng kiến trúc + always-on.
 
 Luồng 1 request /chat:
     Ring 0 (core prompt)  +  Ring 1 (skill chọn theo câu hỏi)
@@ -27,10 +27,19 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from app import cycle, pipeline, worker  # noqa: E402
 from app.brain import brain  # noqa: E402
 from app.routing import pick_model  # noqa: E402
+from app.schemas import (  # noqa: E402
+    ChatIn,
+    EventIn,
+    MemIn,
+    MemQuery,
+    OutboxIn,
+    TimerIn,
+)
 from app.tools import TOOL_SPECS, call_tool  # noqa: E402
-from core import memory, skills  # noqa: E402
+from core import agent, memory, skills  # noqa: E402
 from core.prompt import build_system_prompt  # noqa: E402
 
 # Telemetry: biến mỗi lượt gọi API thành mẫu huấn luyện (đã che dữ liệu).
@@ -49,34 +58,18 @@ NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "4096"))
 TEMPERATURE = float(os.getenv("OLLAMA_TEMPERATURE", "0.3"))
 MAX_HISTORY = int(os.getenv("MAX_HISTORY_TURNS", "20"))
 
-app = FastAPI(title="CRAZYTOP Tier1", version="2.1")
+app = FastAPI(title="CRAZYTOP Tier1", version="3.3.1")
 
 
-class ChatIn(BaseModel):
-    message: str
-    lang: str = "vi"
-    user_id: int = 0
-    user_name: str = ""
-    history: list[dict[str, Any]] = Field(default_factory=list)
-    model: str | None = None
-    skill: str | None = None          # ép 1 skill cụ thể (nút Công cụ)
-    use_memory: bool = True
-    save_memory: bool = True
-    # "private" = chat riêng (bật hedge cho nhanh) | "group"/"channel" = tuần tự
-    chat_type: str = "private"
+@app.on_event("startup")
+async def _startup() -> None:
+    """Bật vòng lặp always-on (hẹn giờ + sự kiện). Tắt bằng ALWAYS_ON=0."""
+    worker.start()
 
 
-class MemIn(BaseModel):
-    user_id: int
-    text: str
-    kind: str = "note"
-    tags: str = ""
-
-
-class MemQuery(BaseModel):
-    user_id: int
-    query: str
-    limit: int = 8
+@app.on_event("shutdown")
+async def _shutdown() -> None:
+    await worker.stop()
 
 
 def _auth(authorization: str | None) -> None:
@@ -114,46 +107,13 @@ def _ollama_stream(model: str, messages: list[dict[str, Any]], chat_type: str = 
 
 
 def _prepare(body: ChatIn) -> tuple[str, list[dict], list[dict[str, Any]], str, str]:
-    """Dựng 4 vòng: Ring 0 (prompt) + Ring 1 (skill) + Ring 3 (memory) + khoá ngôn ngữ."""
-    lang = body.lang if body.lang in ("vi", "en", "zh") else "vi"
-    memory.current_user.set(body.user_id or 0)
-
-    if body.skill:
-        chosen = [s for s in skills.load_all() if s["name"] == body.skill]
-    else:
-        chosen = skills.pick(body.message)
-
-    mem_block = memory.context_block(body.message, body.user_id) if body.use_memory and body.user_id else ""
-    work = memory.work_block(body.user_id) if body.use_memory and body.user_id else ""
-    system = build_system_prompt(
-        lang=lang, skills=chosen, memory_block=mem_block, user_name=body.user_name, work_block=work
-    )
-
-    model = body.model or pick_model(body.message)
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": system},
-        *body.history[-MAX_HISTORY:],
-        {"role": "user", "content": body.message},
-    ]
-    return lang, chosen, messages, model, mem_block
+    """Dựng 4 vòng — uỷ quyền cho app/pipeline.py (1 não duy nhất cho mọi đường vào)."""
+    return pipeline.build_messages(body)
 
 
 def _log_turn(user_id: int, question: str, answer: str) -> None:
-    """Lưu cả câu hỏi lẫn câu trả lời vào memory_log.
-
-    Vì sao lưu cả câu trả lời: lớp recall (core/memory.py) đọc lại log này để
-    "nhớ việc" qua nhiều phiên. Chỉ lưu câu hỏi thì model biết đã bàn gì nhưng
-    không biết mình đã chốt/hứa gì. Cắt 300 ký tự cho nhẹ, không lưu file/thông
-    tin nhạy cảm (log ở đây chỉ là snippet hội thoại).
-    """
-    if not user_id:
-        return
-    try:
-        memory.log("chat", (question or "")[:300], user_id=user_id)
-        if answer:
-            memory.log("reply", answer[:300], user_id=user_id)
-    except Exception:  # noqa: BLE001 — log không bao giờ được làm hỏng chat
-        pass
+    """Ghi snippet hội thoại vào memory_log (xem app/pipeline.log_turn)."""
+    pipeline.log_turn(user_id, question, answer)
 
 
 def _nd(obj: dict[str, Any]) -> str:
@@ -184,7 +144,7 @@ async def health() -> dict:
     cloud_ok = bool(b.get("chain"))
     return {
         "ok": local_ok or cloud_ok,
-        "version": "3.1",
+        "version": "3.3.1",
         "local": {"ok": local_ok, "models": models, "error": local_err},
         "brain": b,
         # --- tương thích ngược (v2.x) ---
@@ -257,78 +217,7 @@ async def memory_search(body: MemQuery, authorization: str | None = Header(defau
 @app.post("/chat")
 async def chat(body: ChatIn, authorization: str | None = Header(default=None)) -> dict:
     _auth(authorization)
-
-    lang, chosen, messages, model, mem_block = _prepare(body)
-    trace: list[dict[str, Any]] = []
-
-    for _ in range(MAX_ROUNDS):
-        msg = await _ollama(model, messages)
-        calls = msg.get("tool_calls") or []
-        if not calls:
-            answer = msg.get("content", "")
-            if body.save_memory and body.user_id:
-                _log_turn(body.user_id, body.message, answer)
-            # ghi mẫu huấn luyện (đã che key/email/phone) — lỗi ghi không được làm hỏng chat
-            if telemetry is not None:
-                telemetry.record(
-                    user_text=body.message,
-                    answer=answer,
-                    lang=lang,
-                    provider=brain.provider,
-                    model=model,
-                    skills=skills.names(chosen),
-                    tool_trace=trace,
-                    system_prompt=messages[0].get("content", "") if messages else "",
-                    user_id=body.user_id,
-                )
-            return {
-                "answer": answer,
-                "model": model,
-                "provider": brain.provider,
-                "lang": lang,
-                "skills": skills.names(chosen),
-                "memory_used": bool(mem_block),
-                "trace": trace,
-            }
-
-        messages.append(msg)
-        for tc in calls:
-            fn = tc.get("function", {})
-            name = fn.get("name", "")
-            args = fn.get("arguments") or {}
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args)
-                except json.JSONDecodeError:
-                    args = {}
-            result = await call_tool(name, args)
-            trace.append(
-                {"tool": name, "args": args, "ok": result.get("ok"), "preview": str(result)[:240]}
-            )
-            messages.append(
-                {
-                    "role": "tool",
-                    "name": name,
-                    "content": json.dumps(result, ensure_ascii=False)[:20000],
-                }
-            )
-
-    # chạm trần tool → buộc trả lời bằng dữ liệu đã có
-    messages.append(
-        {
-            "role": "user",
-            "content": "Đã chạm giới hạn công cụ. Hãy trả lời bằng những gì đã có, nêu rõ phần còn thiếu.",
-        }
-    )
-    final = await _ollama(model, [messages[0], *messages[1:]])
-    return {
-        "answer": final.get("content", ""),
-        "model": model,
-        "lang": lang,
-        "skills": skills.names(chosen),
-        "trace": trace,
-        "truncated": True,
-    }
+    return await pipeline.run_turn(body)
 
 
 @app.post("/chat/stream")
@@ -469,3 +358,146 @@ async def chat_stream(body: ChatIn, authorization: str | None = Header(default=N
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+# ================================================================ v3.3 always-on
+# Hẹn giờ · hộp thư sự kiện · outbox · xuất file .txt
+# Bot là "tay": nó gọi mấy route này để đặt việc và để lấy tin cần gửi.
+# Tách khỏi bot giúp não không phụ thuộc vòng polling Telegram.
+
+EXPORT_DIR = Path(os.getenv("EXPORT_DIR") or str(ROOT / "data" / "exports"))
+
+
+@app.post("/agent/timers")
+async def timer_create(body: TimerIn, authorization: str | None = Header(default=None)) -> dict:
+    """Đặt 1 việc hẹn giờ (nhắc việc / gửi tin lúc khác / lặp lại)."""
+    _auth(authorization)
+    return agent.set_timer(
+        body.user_id,
+        body.chat_id,
+        body.when,
+        body.payload,
+        kind=body.kind,
+        repeat_secs=body.repeat_secs,
+        lang=body.lang,
+    )
+
+
+@app.get("/agent/timers")
+async def timer_index(
+    user_id: int = 0,
+    include_done: bool = False,
+    authorization: str | None = Header(default=None),
+) -> dict:
+    _auth(authorization)
+    rows = agent.list_timers(user_id, include_done=include_done)
+    for r in rows:
+        r["run_at_text"] = agent.fmt_ts(r.get("run_at"))
+    return {"ok": True, "count": len(rows), "timers": rows}
+
+
+@app.delete("/agent/timers")
+async def timer_delete(
+    user_id: int = 0, which: str = "all", authorization: str | None = Header(default=None)
+) -> dict:
+    _auth(authorization)
+    return agent.cancel_timer(user_id, which)
+
+
+@app.post("/agent/events")
+async def event_push(body: EventIn, authorization: str | None = Header(default=None)) -> dict:
+    """Bỏ 1 sự kiện vào hộp thư (webhook ngoài, cron, hệ thống khác)."""
+    _auth(authorization)
+    return agent.push_event(
+        body.payload,
+        source=body.source,
+        etype=body.etype,
+        dedupe_key=body.dedupe_key,
+        user_id=body.user_id,
+        chat_id=body.chat_id,
+        lang=body.lang,
+    )
+
+
+@app.post("/agent/outbox")
+async def outbox_add(body: OutboxIn, authorization: str | None = Header(default=None)) -> dict:
+    _auth(authorization)
+    return agent.enqueue(
+        body.chat_id,
+        body.text,
+        kind=body.kind,
+        file_name=body.file_name,
+        caption=body.caption,
+        user_id=body.user_id,
+        reply_to=body.reply_to,
+        origin=body.origin,
+    )
+
+
+@app.get("/agent/outbox")
+async def outbox_pick(limit: int = 20, authorization: str | None = Header(default=None)) -> dict:
+    """Bot lấy tin đang chờ để gửi (claim nguyên tử — 2 bot không gửi trùng)."""
+    _auth(authorization)
+    rows = agent.claim_outbox(limit)
+    return {"ok": True, "count": len(rows), "items": rows}
+
+
+@app.post("/agent/outbox/{outbox_id}/sent")
+async def outbox_sent(outbox_id: int, authorization: str | None = Header(default=None)) -> dict:
+    _auth(authorization)
+    agent.outbox_sent(outbox_id)
+    return {"ok": True}
+
+
+@app.post("/agent/outbox/{outbox_id}/fail")
+async def outbox_fail(
+    outbox_id: int,
+    error: str = "",
+    authorization: str | None = Header(default=None),
+) -> dict:
+    _auth(authorization)
+    return agent.outbox_fail(outbox_id, error)
+
+
+@app.get("/agent/stats")
+async def agent_stats(authorization: str | None = Header(default=None)) -> dict:
+    """Số việc đang chờ/đang lỗi + nhịp tim của vòng quét (worker còn sống?)."""
+    _auth(authorization)
+    from app import worker
+
+    return {"ok": True, **agent.stats(), "worker": worker.stats()}
+
+
+@app.post("/cycle/run")
+async def cycle_run(batch: int = 3, authorization: str | None = Header(default=None)) -> dict:
+    """Chạy tay 1 nhịp (dùng cho cron/systemd timer nếu không muốn bật vòng lặp)."""
+    _auth(authorization)
+    return {"ok": True, **(await cycle.tick(batch=batch))}
+
+
+@app.post("/export/text")
+async def export_text_route(payload: dict, authorization: str | None = Header(default=None)) -> dict:
+    """Chuẩn hoá nội dung rồi ghi ra .txt — KHÔNG để model tự "tạo file".
+
+    body: {"text": "...", "name": "ten-file", "lang": "vi"}
+    trả : {"ok": true, "path": "...", "filename": "...", "bytes": 123}
+    """
+    _auth(authorization)
+    from app import exporter
+
+    text = str(payload.get("text") or "")
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="text rỗng")
+    name = str(payload.get("name") or "") or exporter.filename_from_request(text)
+    # "request" là câu người dùng đã hỏi (nếu có). Đừng truyền chính nội dung làm
+    # yêu cầu: bộ lọc echo sẽ tưởng model chép lời người dùng và viết lại từ đầu.
+    question = str(payload.get("request") or "")
+    path, cleaned, _retried = await exporter.export_text(
+        question, text, lang=str(payload.get("lang") or "vi"), name_hint=name, out_dir=EXPORT_DIR
+    )
+    return {
+        "ok": True,
+        "path": str(path),
+        "filename": path.name,
+        "bytes": path.stat().st_size,
+        "chars": len(cleaned),
+    }

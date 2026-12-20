@@ -254,6 +254,58 @@ TOOL_SPECS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "timer_set",
+            "description": (
+                "Đặt một việc HẸN GIỜ cho chính người dùng này: nhắc việc, hoặc một câu "
+                "cần gửi vào lúc khác (kể cả lặp lại hằng ngày/hằng tuần). "
+                "Dùng khi người dùng nói 'nhắc mình lúc 20h', 'mai 8h gửi mình tổng kết', "
+                "'mỗi sáng 7h nhắc ...'. 'when' nhận: 'in 30m', 'sau 2 giờ', '20:30', "
+                "'2026-12-21 08:00', '21/12/2026 07:30'. 'text' là NỘI DUNG sẽ gửi cho "
+                "người dùng lúc đó — viết đủ ý, đừng viết tắt."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "when": {"type": "string", "description": "Thời điểm: '20:30', 'in 2h', '21/12/2026 07:30'"},
+                    "text": {"type": "string", "description": "Nội dung gửi cho người dùng lúc đó"},
+                    "repeat_secs": {
+                        "type": "integer",
+                        "description": "0 = chỉ 1 lần. Lặp lại: 86400 = mỗi ngày, 604800 = mỗi tuần, 3600 = mỗi giờ",
+                    },
+                },
+                "required": ["when", "text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "timer_list",
+            "description": "Xem các việc hẹn giờ đang chờ của người dùng này (kèm thời điểm và lặp lại).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "include_done": {"type": "boolean", "description": "Có lấy cả việc đã xong/đã huỷ không"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "timer_cancel",
+            "description": "Huỷ việc hẹn giờ. which='all' để huỷ hết, hoặc truyền id cụ thể.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "which": {"type": "string", "description": "'all' hoặc id của việc cần huỷ"},
+                },
+            },
+        },
+    },
 ]
 
 # ---------------------------------------------------------------- helpers
@@ -534,6 +586,63 @@ async def task_done(id_or_title: str) -> dict:
     return _memory().task_done(id_or_title)
 
 
+# ---------------------------------------------------------------- hẹn giờ (v3.2)
+
+async def timer_set(when: str, text: str, repeat_secs: int = 0) -> dict:
+    """Hẹn giờ. user_id/chat_id lấy từ context của lượt (memory.current_*)."""
+    from core import agent
+
+    uid = _memory().current_user.get()
+    chat = _memory().current_chat.get()
+    lang = _memory().current_lang.get() or "vi"
+    if not chat:
+        return {"ok": False, "error": "không xác định được chat để nhắc (thiếu chat_id)"}
+    res = agent.set_timer(
+        uid, chat, when, text, kind="remind", repeat_secs=int(repeat_secs or 0), lang=lang
+    )
+    if not res.get("ok"):
+        return res
+    return {
+        "ok": True,
+        "id": res["id"],
+        "run_at": res["run_at_text"],
+        "repeat": res.get("repeat_text") or "một lần",
+        "message": (
+            f"Đã hẹn {res['run_at_text']}"
+            + (f" ({res['repeat_text']})" if res.get("repeat_text") else "")
+            + ". Đúng giờ mình sẽ nhắn."
+        ),
+    }
+
+
+async def timer_list(include_done: bool = False) -> dict:
+    from core import agent
+
+    rows = agent.list_timers(
+        _memory().current_user.get(), include_done=bool(include_done), limit=30
+    )
+    items = [
+        {
+            "id": r["id"],
+            "when": agent.fmt_ts(r["run_at"]),
+            "repeat": agent._repeat_text(int(r["repeat_secs"])) if r["repeat_secs"] else "một lần",
+            "status": r["status"],
+            "text": (r["payload"] or "")[:200],
+        }
+        for r in rows
+    ]
+    return {"ok": True, "count": len(items), "timers": items}
+
+
+async def timer_cancel(which: str = "all") -> dict:
+    from core import agent
+
+    res = agent.cancel_timer(_memory().current_user.get(), which)
+    if res.get("ok"):
+        res["message"] = f"Đã huỷ {res.get('cancelled', 0)} việc hẹn giờ."
+    return res
+
+
 MAPPING = {
     "fetch_url": fetch_url,
     "video_info": video_info,
@@ -549,6 +658,9 @@ MAPPING = {
     "task_save": task_save,
     "task_list": task_list,
     "task_done": task_done,
+    "timer_set": timer_set,
+    "timer_list": timer_list,
+    "timer_cancel": timer_cancel,
     "run_shell": run_shell,
 }
 

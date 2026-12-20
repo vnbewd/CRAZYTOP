@@ -148,5 +148,14 @@
   "policy.usage": "Xem: /policy\nĐổi: /policy privacy.cccd deny\nBỏ đặt: /policy reset privacy.cccd",
   "policy.saved": "Đã đặt {key} = {value} ✅ (có hiệu lực ngay)",
   "policy.bad": "Không đặt được: {error}",
-  "policy.reset_done": "Đã bỏ đặt {key} → về mặc định {value}"
+  "policy.reset_done": "Đã bỏ đặt {key} → về mặc định {value}",
+  "export.working": "Đang viết nội dung rồi xuất file .txt, chờ chút…",
+  "export.sent": "📄 File .txt đây, mở ra là có nguyên nội dung.",
+  "export.empty": "Mình chưa viết được nội dung nào để xuất. Nói rõ hơn giúp mình: xuất file về cái gì?",
+  "export.usage": "Xuất file kiểu: “xuất file txt bài thơ về mẹ”, hoặc reply tin cần xuất rồi gõ /txt.",
+  "timer.set": "⏰ Đã hẹn {when} — mình sẽ nhắc: {text}",
+  "timer.list_head": "⏰ Việc đang chờ:",
+  "timer.none": "Chưa có việc nào đang chờ. Đặt kiểu: “nhắc mình 20h30 họp với khách”.",
+  "timer.cancelled": "Đã huỷ {n} việc hẹn giờ.",
+  "timer.bad_time": "Mình chưa hiểu mốc giờ đó. Ví dụ: “nhắc mình 20h30 …”, “nhắc tôi sau 30 phút …”."
 }
