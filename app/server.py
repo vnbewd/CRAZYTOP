@@ -58,7 +58,7 @@ NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "4096"))
 TEMPERATURE = float(os.getenv("OLLAMA_TEMPERATURE", "0.3"))
 MAX_HISTORY = int(os.getenv("MAX_HISTORY_TURNS", "20"))
 
-app = FastAPI(title="CRAZYTOP Tier1", version="3.3.1")
+app = FastAPI(title="CRAZYTOP Tier1", version="3.4.0")
 
 
 @app.on_event("startup")
@@ -144,7 +144,7 @@ async def health() -> dict:
     cloud_ok = bool(b.get("chain"))
     return {
         "ok": local_ok or cloud_ok,
-        "version": "3.3.1",
+        "version": "3.4.0",
         "local": {"ok": local_ok, "models": models, "error": local_err},
         "brain": b,
         # --- tương thích ngược (v2.x) ---
@@ -472,6 +472,126 @@ async def cycle_run(batch: int = 3, authorization: str | None = Header(default=N
     """Chạy tay 1 nhịp (dùng cho cron/systemd timer nếu không muốn bật vòng lặp)."""
     _auth(authorization)
     return {"ok": True, **(await cycle.tick(batch=batch))}
+
+
+@app.get("/mailhub/status")
+async def mailhub_status_route(authorization: str | None = Header(default=None)) -> dict:
+    """Trạng thái MailHub: version + thống kê + danh sách acc (đã che mật khẩu)."""
+    _auth(authorization)
+    from app import mailhub_bridge as mh
+
+    try:
+        return await mh.state_summary()
+    except mh.MailHubError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.get("/mailhub/accounts")
+async def mailhub_accounts_route(search: str = "", authorization: str | None = Header(default=None)) -> dict:
+    _auth(authorization)
+    from app import mailhub_bridge as mh
+
+    try:
+        accs = await mh.list_accounts(search=search)
+    except mh.MailHubError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"ok": True, "count": len(accs), "accounts": accs}
+
+
+@app.post("/mailhub/gmail")
+async def mailhub_gmail_route(payload: dict, authorization: str | None = Header(default=None)) -> dict:
+    """Mở Gmail trong profile của acc: {"account": "3" | "a@gmail.com"}."""
+    _auth(authorization)
+    from app import mailhub_bridge as mh
+
+    try:
+        return await mh.open_gmail(str(payload.get("account") or ""))
+    except mh.MailHubError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/mailhub/inbox")
+async def mailhub_inbox_route(payload: dict, authorization: str | None = Header(default=None)) -> dict:
+    _auth(authorization)
+    from app import mailhub_bridge as mh
+
+    try:
+        return await mh.inbox(
+            str(payload.get("account") or ""),
+            limit=int(payload.get("limit") or 10),
+            unread_only=bool(payload.get("unread_only")),
+            search=str(payload.get("search") or ""),
+        )
+    except mh.MailHubError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/mailhub/read")
+async def mailhub_read_route(payload: dict, authorization: str | None = Header(default=None)) -> dict:
+    _auth(authorization)
+    from app import mailhub_bridge as mh
+
+    try:
+        return await mh.read_mail(
+            str(payload.get("account") or ""),
+            str(payload.get("uid") or ""),
+            folder=str(payload.get("folder") or "INBOX"),
+        )
+    except mh.MailHubError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/mailhub/fb")
+async def mailhub_fb_route(payload: dict, authorization: str | None = Header(default=None)) -> dict:
+    """Chạy Facebook tự động: {"kind": "like"|"friend", "accounts": ["3", ...], "limit": 10}."""
+    _auth(authorization)
+    from app import mailhub_bridge as mh
+
+    refs = payload.get("accounts") or []
+    if isinstance(refs, str):
+        refs = [x.strip() for x in refs.replace(";", ",").split(",") if x.strip()]
+    try:
+        return await mh.fb_run(
+            str(payload.get("kind") or "like"),
+            list(refs),
+            limit=payload.get("limit"),
+            targets=payload.get("targets") if isinstance(payload.get("targets"), list) else None,
+        )
+    except mh.MailHubError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.get("/mailhub/fb/state")
+async def mailhub_fb_state_route(job: str = "", authorization: str | None = Header(default=None)) -> dict:
+    _auth(authorization)
+    from app import mailhub_bridge as mh
+
+    try:
+        return await mh.fb_state(job)
+    except mh.MailHubError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/mailhub/fb/stop")
+async def mailhub_fb_stop_route(payload: dict, authorization: str | None = Header(default=None)) -> dict:
+    _auth(authorization)
+    from app import mailhub_bridge as mh
+
+    try:
+        return await mh.fb_stop(str(payload.get("job") or ""))
+    except mh.MailHubError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.get("/mailhub/totp")
+async def mailhub_totp_route(account: str = "", authorization: str | None = Header(default=None)) -> dict:
+    _auth(authorization)
+    from app import mailhub_bridge as mh
+
+    try:
+        return await mh.get_totp(account)
+    except mh.MailHubError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.post("/export/text")

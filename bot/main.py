@@ -90,6 +90,10 @@ def main() -> None:
                 BotCommand("nhac", "Đặt nhắc việc (nhac 20h30 hop)"),
                 BotCommand("hen", "Xem việc đang hẹn giờ"),
                 BotCommand("huyhen", "Huỷ việc hẹn giờ"),
+                BotCommand("mailhub", "MailHub — trạng thái & lệnh"),
+                BotCommand("gmail", "Mở Gmail trong profile"),
+                BotCommand("inbox", "Xem hộp thư Gmail"),
+                BotCommand("fb", "Facebook autolike / auto kết bạn"),
             ]
         )
     except ApiTelegramException as e:

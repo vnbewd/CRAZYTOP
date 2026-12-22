@@ -306,6 +306,107 @@ TOOL_SPECS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "mailhub_status",
+            "description": (
+                "Xem trạng thái MailHub: số acc, thống kê trạng thái, danh sách acc "
+                "(id, email, nhóm, trạng thái). Dùng khi người dùng hỏi về kho acc Gmail trong MailHub."
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mailhub_gmail",
+            "description": (
+                "Mở Gmail trong profile của một acc MailHub (trình duyệt thật, đúng proxy + vân tay). "
+                "Dùng khi người dùng muốn mở/đăng nhập Gmail của acc."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "account": {"type": "string", "description": "id hoặc email của acc trong MailHub"},
+                },
+                "required": ["account"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mailhub_inbox",
+            "description": "Xem danh sách thư mới nhất trong hộp thư Gmail của một acc MailHub (uid, người gửi, tiêu đề, ngày).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "account": {"type": "string", "description": "id hoặc email của acc"},
+                    "limit": {"type": "integer", "description": "số thư tối đa (mặc định 10, tối đa 50)"},
+                    "unread_only": {"type": "boolean", "description": "chỉ thư chưa đọc"},
+                    "search": {"type": "string", "description": "tìm theo người gửi/tiêu đề"},
+                },
+                "required": ["account"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mailhub_read",
+            "description": "Đọc nội dung đầy đủ một thư Gmail theo uid (lấy uid từ mailhub_inbox).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "account": {"type": "string", "description": "id hoặc email của acc"},
+                    "uid": {"type": "string", "description": "uid của thư"},
+                    "folder": {"type": "string", "description": "mặc định INBOX"},
+                },
+                "required": ["account", "uid"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mailhub_fb",
+            "description": (
+                "Chạy Facebook tự động trong MailHub: 'like' = tự thích bài trên newsfeed, "
+                "'friend' = tự gửi lời mời kết bạn. Dùng khi người dùng muốn autolike / auto kết bạn."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["like", "friend"]},
+                    "accounts": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "danh sách id hoặc email acc",
+                    },
+                    "limit": {"type": "integer", "description": "số thao tác tối đa mỗi acc (tùy chọn)"},
+                    "targets": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "link/trang đích tùy chọn cho autolike",
+                    },
+                },
+                "required": ["kind", "accounts"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mailhub_totp",
+            "description": "Lấy mã 2FA hiện tại của một acc MailHub.",
+            "parameters": {
+                "type": "object",
+                "properties": {"account": {"type": "string"}},
+                "required": ["account"],
+            },
+        },
+    },
 ]
 
 # ---------------------------------------------------------------- helpers
@@ -643,7 +744,84 @@ async def timer_cancel(which: str = "all") -> dict:
     return res
 
 
+# ---------------------------------------------------------------- MailHub tools
+# CRAZYTOP điều khiển MailHub (cùng máy / cùng VPS) qua HTTP localhost:8770.
+# Mọi hàm trả {"ok": bool, ...}; lỗi nối MailHub trả ok=False kèm câu tiếng Việt.
+
+async def mailhub_status() -> dict:
+    from app import mailhub_bridge as mh
+
+    summ = await mh.state_summary()
+    accs = summ.get("accounts") or []
+    return {
+        "ok": True,
+        "version": summ.get("version"),
+        "stats": summ.get("stats") or {},
+        "count": len(accs),
+        "accounts": accs[:40],
+    }
+
+
+async def mailhub_gmail(account: str = "") -> dict:
+    from app import mailhub_bridge as mh
+
+    res = await mh.open_gmail(account)
+    acc = res["account"]
+    return {
+        "ok": True,
+        "id": acc["id"],
+        "email": acc["email"],
+        "logged_in": (res.get("live") or {}).get("logged_in"),
+        "closing_in": (res.get("live") or {}).get("closing_in"),
+        "note": "Cửa sổ profile đang mở ở Gmail; nếu chưa đăng nhập thì đăng nhập 1 lần.",
+    }
+
+
+async def mailhub_inbox(account: str = "", limit: int = 10, unread_only: bool = False,
+                        search: str = "") -> dict:
+    from app import mailhub_bridge as mh
+
+    res = await mh.inbox(account, limit=limit, unread_only=bool(unread_only), search=search or "")
+    res["account"] = {"id": res["account"]["id"], "email": res["account"]["email"]}
+    return res
+
+
+async def mailhub_read(account: str = "", uid: str = "", folder: str = "INBOX") -> dict:
+    from app import mailhub_bridge as mh
+
+    res = await mh.read_mail(account, uid, folder=folder or "INBOX")
+    mail = res.get("mail") or {}
+    mail["body"] = _clip(str(mail.get("body") or ""), 8000)
+    res["account"] = {"id": res["account"]["id"], "email": res["account"]["email"]}
+    return res
+
+
+async def mailhub_fb(kind: str = "like", accounts=None, limit: int = 0, targets=None) -> dict:
+    from app import mailhub_bridge as mh
+
+    refs = accounts or []
+    if isinstance(refs, str):
+        refs = [x.strip() for x in refs.replace(";", ",").split(",") if x.strip()]
+    res = await mh.fb_run(kind or "like", list(refs), limit=(int(limit) if limit else None), targets=targets)
+    res["accounts"] = [{"id": a["id"], "email": a["email"]} for a in res.get("accounts") or []]
+    return res
+
+
+async def mailhub_totp(account: str = "") -> dict:
+    from app import mailhub_bridge as mh
+
+    res = await mh.get_totp(account)
+    res["account"] = {"id": res["account"]["id"], "email": res["account"]["email"]}
+    return res
+
+
 MAPPING = {
+    "mailhub_status": mailhub_status,
+    "mailhub_gmail": mailhub_gmail,
+    "mailhub_inbox": mailhub_inbox,
+    "mailhub_read": mailhub_read,
+    "mailhub_fb": mailhub_fb,
+    "mailhub_totp": mailhub_totp,
     "fetch_url": fetch_url,
     "video_info": video_info,
     "list_archive": list_archive,

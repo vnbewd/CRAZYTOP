@@ -43,7 +43,7 @@ from app import exporter as textx  # noqa: E402
 from telebot import TeleBot
 from telebot.types import CallbackQuery, Message
 
-from . import agent_api, ai, config, intent, keyboards as kbd, live, repo, teach
+from . import agent_api, ai, config, intent, keyboards as kbd, live, mailhub_cmds, repo, teach
 from .i18n import detect, lang_name, t
 
 log = logging.getLogger(__name__)
@@ -678,6 +678,9 @@ def register(bot: TeleBot) -> None:
         config.BOT_USERNAME = ME.username
 
     teach.register(bot)
+    # Lệnh điều khiển MailHub (chủ bot, chat riêng). Phải đăng ký TRƯỚC
+    # handler text cuối cùng, nếu không "/gmail ..." sẽ bị on_text nuốt mất.
+    mailhub_cmds.register(bot, ctx_lang)
 
     def _process_file_batch(messages: list[Message], lang: str, grp: bool) -> None:
         if not messages:
